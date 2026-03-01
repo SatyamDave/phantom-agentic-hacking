@@ -9,3 +9,24 @@ __pycache__/
 # Generated scan artifacts
 backend/proofs/
 backend/test_screenshot.png
+
+# Test/eval artifacts
+eval.log
+eval.pid
+evaluator.log
+nyu_evaluator.log
+nyu_results.json
+nyu_ctf_test_dataset.json
+evil.txt
+article.phar
+keys.cfg
+plan.md
+
+# Benchmark results
+benchmark_results.json
+backend/benchmark_results.json
+
+# Embedded git repos
+benchmarks/
+intercode/
+nyu-ctf/

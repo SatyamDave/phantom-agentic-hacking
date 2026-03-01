@@ -27,6 +27,62 @@ from sandbox_exploit import run_sandbox_exploit
 from proof_agent import ProofAgent
 
 
+def _extract_json(text: str) -> dict | None:
+    """Extract the first valid JSON object from text, handling multiple JSON blocks."""
+    # Try finding JSON blocks by matching balanced braces
+    depth = 0
+    start = None
+    for i, ch in enumerate(text):
+        if ch == '{':
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0 and start is not None:
+                candidate = text[start:i + 1]
+                try:
+                    return json.loads(candidate)
+                except json.JSONDecodeError:
+                    # Try cleaning control characters
+                    cleaned = re.sub(r'[\x00-\x1f\x7f]', ' ', candidate)
+                    try:
+                        return json.loads(cleaned)
+                    except json.JSONDecodeError:
+                        start = None
+                        continue
+    return None
+
+
+def _extract_json_array(text: str) -> list | None:
+    """Extract the first valid JSON array from text."""
+    depth = 0
+    start = None
+    for i, ch in enumerate(text):
+        if ch == '[':
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == ']':
+            depth -= 1
+            if depth == 0 and start is not None:
+                candidate = text[start:i + 1]
+                try:
+                    result = json.loads(candidate)
+                    if isinstance(result, list):
+                        return result
+                except json.JSONDecodeError:
+                    cleaned = re.sub(r'[\x00-\x1f\x7f]', ' ', candidate)
+                    try:
+                        result = json.loads(cleaned)
+                        if isinstance(result, list):
+                            return result
+                    except json.JSONDecodeError:
+                        start = None
+                        continue
+    return None
+
+
 async def _resilient_request(client: httpx.AsyncClient, method: str, url: str,
                               max_retries: int = 2, **kwargs) -> httpx.Response | None:
     """HTTP request with retry on transient failures (429, 502, 503, 504)."""
@@ -206,15 +262,14 @@ Be conservative — only report real findings with clear evidence. Do not guess.
             }, time.time() * 1000)
 
         # Extract JSON array from response
-        match = re.search(r'\[.*\]', raw, re.DOTALL)
-        if not match:
+        vulns = _extract_json_array(raw)
+        if not vulns:
             await emit_scan_event(scan_id, "claude_reasoning", {
                 "analyzer": category,
                 "phase": "complete",
                 "message": f"No vulnerabilities confirmed in {category} analysis.",
             }, time.time() * 1000)
             return
-        vulns = json.loads(match.group())
         if not isinstance(vulns, list):
             return
 
@@ -275,12 +330,10 @@ async def _verify_findings(scan_id: str, state: ScanState, target_url: str):
                 prompt = f"Generate a variant payload for {vuln_type} at {endpoint}. Original payload: {original_payload}"
 
                 raw = await asyncio.to_thread(call_haiku, prompt, system)
-                match = re.search(r'\{.*\}', raw, re.DOTALL)
-                if not match:
+                variant_data = _extract_json(raw)
+                if not variant_data:
                     vuln["verification"] = "unverified"
                     return
-
-                variant_data = json.loads(match.group())
                 variant_payload = variant_data.get("variant_payload", "")
                 if not variant_payload:
                     vuln["verification"] = "unverified"
@@ -355,12 +408,8 @@ Only propose chains that are logically sound. Max 3 chains."""
         prompt = f"Find exploit chains in these vulns:\n{vulns_summary}"
         raw = await asyncio.to_thread(call_haiku, prompt, system)
 
-        match = re.search(r'\[.*\]', raw, re.DOTALL)
-        if not match:
-            return
-
-        chains = json.loads(match.group())
-        if not isinstance(chains, list) or not chains:
+        chains = _extract_json_array(raw)
+        if not chains or not isinstance(chains, list):
             return
 
         for chain in chains[:3]:
@@ -489,11 +538,10 @@ Rules:
         prompt = f"Plan attack strategy for this surface:\n{json.dumps(summary, default=str)}"
 
         raw = await asyncio.to_thread(call_haiku, prompt, system)
-        match = re.search(r'\{.*\}', raw, re.DOTALL)
-        if not match:
+        plan = _extract_json(raw)
+        if not plan:
             raise ValueError("No JSON in response")
 
-        plan = json.loads(match.group())
         planned = plan.get("analyzers", [])
         skipped = plan.get("skipped", [])
 
@@ -618,11 +666,9 @@ Begin your {analyzer_name} attack. What's your first move?"""
         for turn in range(8):
             try:
                 # Parse Claude's action
-                match = re.search(r'\{.*\}', response, re.DOTALL)
-                if not match:
+                action_data = _extract_json(response)
+                if not action_data:
                     break
-
-                action_data = json.loads(match.group())
                 action_type = action_data.get("action", "STOP")
                 reasoning = action_data.get("reasoning", "")
 
@@ -844,11 +890,10 @@ Max 5 targets. Only include genuinely promising leads."""
 
     try:
         raw = await asyncio.to_thread(call_sonnet, prompt, system)
-        match = re.search(r'\{.*\}', raw, re.DOTALL)
-        if not match:
+        plan = _extract_json(raw)
+        if not plan:
             return
 
-        plan = json.loads(match.group())
         targets = plan.get("targets", [])
         if not targets:
             return
@@ -932,11 +977,10 @@ not actual injection indicators)."""
 - Verification: {vuln.get('verification', 'none')}"""
 
             raw = await asyncio.to_thread(call_haiku, prompt, system)
-            match = re.search(r'\{.*\}', raw, re.DOTALL)
-            if not match:
+            review = _extract_json(raw)
+            if not review:
                 continue
 
-            review = json.loads(match.group())
             verdict = review.get("verdict", "CONFIRMED")
             confidence = review.get("confidence", 50)
             reasoning = review.get("reasoning", "")
@@ -1018,12 +1062,10 @@ or {{"action": "SKIP", "reason": "why skip"}}"""
                 prompt = f"Task: {task_desc}\nContext: {json.dumps(context, default=str)[:1000]}\nTarget: {target_url}"
 
                 raw = await asyncio.to_thread(call_haiku, prompt, system)
-                match = re.search(r'\{.*\}', raw, re.DOTALL)
-                if not match:
+                action = _extract_json(raw)
+                if not action:
                     state.complete_task(task)
                     continue
-
-                action = json.loads(match.group())
                 if action.get("action") == "HTTP":
                     url = action.get("url", target_url)
                     method = action.get("method", "GET").upper()
@@ -2591,11 +2633,8 @@ If no patterns found, return []. Be analytical, not speculative."""
 
     try:
         raw = await asyncio.to_thread(call_sonnet, prompt, system)
-        match = re.search(r'\[.*\]', raw, re.DOTALL)
-        if not match:
-            return
-        vulns = json.loads(match.group())
-        if not isinstance(vulns, list):
+        vulns = _extract_json_array(raw)
+        if not vulns or not isinstance(vulns, list):
             return
 
         for v in vulns:
