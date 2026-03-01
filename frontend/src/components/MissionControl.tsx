@@ -1,6 +1,7 @@
 import { useQuery } from 'convex/react'
 import { api } from '../../convex/_generated/api'
 import { useState, useEffect, useMemo, useCallback } from 'react'
+import Markdown from 'react-markdown'
 import AgentArena, { getAgentId } from './AgentArena'
 import AgentChat from './AgentChat'
 import CriticalAlert from './CriticalAlert'
@@ -288,14 +289,23 @@ export default function MissionControl({ scanId, targetUrl, isReplay }: Props) {
               Vulnerabilities ({confirmedVulns.length})
             </button>
             {isComplete && (
-              <button
-                onClick={() => { setActiveTab('report'); setShowReport(true) }}
-                className={`text-xs uppercase tracking-wider font-medium transition-colors ${
-                  activeTab === 'report' ? 'text-parallel-blue' : 'text-parallel-muted hover:text-parallel-text'
-                }`}
-              >
-                Report
-              </button>
+              <>
+                <button
+                  onClick={() => { setActiveTab('report'); setShowReport(true) }}
+                  className={`text-xs uppercase tracking-wider font-medium transition-colors ${
+                    activeTab === 'report' ? 'text-parallel-blue' : 'text-parallel-muted hover:text-parallel-text'
+                  }`}
+                >
+                  Report
+                </button>
+                <a
+                  href={`${API_BASE}/reports/${scanId}/download`}
+                  download
+                  className="text-xs uppercase tracking-wider font-medium text-parallel-muted hover:text-parallel-green transition-colors flex items-center gap-1"
+                >
+                  ↓ Download .md
+                </a>
+              </>
             )}
             <button
               onClick={() => setShowReport(!showReport)}
@@ -345,11 +355,43 @@ export default function MissionControl({ scanId, targetUrl, isReplay }: Props) {
               )}
 
               {activeTab === 'report' && (
-                <div className="prose prose-invert prose-sm max-w-none">
+                <div className="report-content">
                   {report ? (
-                    <pre className="text-parallel-text text-xs font-mono whitespace-pre-wrap leading-relaxed bg-transparent p-0 m-0 border-none">
+                    <Markdown
+                      components={{
+                        h1: ({ children }) => <h1 className="text-xl font-bold text-parallel-text mb-4 pb-2 border-b border-parallel-border">{children}</h1>,
+                        h2: ({ children }) => <h2 className="text-lg font-semibold text-parallel-text mt-6 mb-3 pb-1 border-b border-parallel-border/50">{children}</h2>,
+                        h3: ({ children }) => <h3 className="text-sm font-semibold text-parallel-text mt-4 mb-2">{children}</h3>,
+                        h4: ({ children }) => {
+                          const text = String(children)
+                          const isCritical = text.includes('🔴')
+                          const isHigh = text.includes('🟠')
+                          return <h4 className={`text-sm font-semibold mt-4 mb-2 ${isCritical ? 'text-red-400' : isHigh ? 'text-orange-400' : 'text-parallel-text'}`}>{children}</h4>
+                        },
+                        p: ({ children }) => <p className="text-xs text-parallel-text/85 leading-relaxed mb-2">{children}</p>,
+                        strong: ({ children }) => <strong className="text-parallel-text font-semibold">{children}</strong>,
+                        code: ({ children, className }) => {
+                          const isBlock = className?.includes('language-')
+                          if (isBlock) {
+                            return <code className="block bg-parallel-bg rounded p-3 text-xs font-mono text-parallel-amber mb-2 overflow-x-auto">{children}</code>
+                          }
+                          return <code className="bg-parallel-bg px-1.5 py-0.5 rounded text-xs font-mono text-parallel-amber">{children}</code>
+                        },
+                        pre: ({ children }) => <pre className="bg-parallel-bg rounded-lg p-3 mb-3 overflow-x-auto border border-parallel-border">{children}</pre>,
+                        table: ({ children }) => <table className="w-full text-xs mb-3 border-collapse">{children}</table>,
+                        thead: ({ children }) => <thead className="border-b border-parallel-border">{children}</thead>,
+                        th: ({ children }) => <th className="text-left py-1.5 px-2 text-parallel-muted font-medium text-[11px] uppercase tracking-wider">{children}</th>,
+                        td: ({ children }) => <td className="py-1.5 px-2 text-parallel-text/85 border-b border-parallel-border/30">{children}</td>,
+                        ul: ({ children }) => <ul className="list-disc list-inside text-xs text-parallel-text/85 mb-2 space-y-0.5">{children}</ul>,
+                        ol: ({ children }) => <ol className="list-decimal list-inside text-xs text-parallel-text/85 mb-2 space-y-1">{children}</ol>,
+                        li: ({ children }) => <li className="leading-relaxed">{children}</li>,
+                        blockquote: ({ children }) => <blockquote className="border-l-2 border-parallel-amber/50 pl-3 my-2 text-xs text-parallel-muted italic">{children}</blockquote>,
+                        hr: () => <hr className="border-parallel-border/50 my-4" />,
+                        a: ({ href, children }) => <a href={href} target="_blank" rel="noopener noreferrer" className="text-parallel-blue underline hover:text-parallel-text transition-colors">{children}</a>,
+                      }}
+                    >
                       {report}
-                    </pre>
+                    </Markdown>
                   ) : (
                     <span className="text-parallel-muted text-xs">Loading report...</span>
                   )}

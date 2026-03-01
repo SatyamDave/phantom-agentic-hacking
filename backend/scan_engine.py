@@ -33,6 +33,7 @@ class ScanState:
         self.scan_id = scan_id
         self.confirmed_vulns: list = []
         self.risk_score: int = 0
+        self.raw_evidence: list = []  # Raw HTTP evidence for report generation
         self._lock = asyncio.Lock()
 
     async def add_vuln(self, vuln: dict, email: str | None = None):
@@ -69,6 +70,14 @@ async def _claude_analyze(scan_id: str, category: str, test_results: list, state
     """Use Claude to intelligently analyze HTTP test results for vulnerabilities."""
     if not test_results:
         return
+
+    # Store raw evidence for report generation
+    async with state._lock:
+        state.raw_evidence.append({
+            "category": category,
+            "test_count": len(test_results),
+            "results": test_results[:20],  # Keep top 20 per category
+        })
 
     results_str = json.dumps(test_results[:30], indent=2, default=str)[:12000]
 
@@ -208,7 +217,7 @@ async def run_scan(scan_id: str, target_url: str, email: str):
             "thought": f"Generating report. {len(state.confirmed_vulns)} vulnerabilities confirmed."
         }, time.time() * 1000)
 
-        report = _generate_report(target_url, attack_surface, state.confirmed_vulns, start_time)
+        report = await _generate_report(target_url, attack_surface, state, start_time)
 
         if email:
             try:
@@ -1082,75 +1091,163 @@ async def _check_security_headers_deep(attack_surface: AttackSurface, state: Sca
         "finding" if inconsistencies_found > 0 else "request")
 
 
-def _generate_report(target_url: str, attack_surface: AttackSurface, confirmed_vulns: list, start_time: float) -> str:
-    """Generate markdown pentest report."""
+SEVERITY_EMOJI = {"critical": "🔴", "high": "🟠", "medium": "🟡", "low": "🔵"}
+CVSS_ESTIMATE = {"critical": "9.0–10.0", "high": "7.0–8.9", "medium": "4.0–6.9", "low": "0.1–3.9"}
+
+
+async def _generate_report(target_url: str, attack_surface: AttackSurface, state: ScanState, start_time: float) -> str:
+    """Generate a professional pentest report using Claude for deep analysis."""
     duration = time.time() - start_time
+    parsed = urlparse(target_url)
+    hostname = parsed.hostname or target_url
+    confirmed_vulns = state.confirmed_vulns
 
+    # Separate confirmed vs hypothesized
+    confirmed = [v for v in confirmed_vulns if not v.get("vulnType", "").startswith("Hypothesized")]
+    hypothesized = [v for v in confirmed_vulns if v.get("vulnType", "").startswith("Hypothesized")]
+
+    by_sev = {}
+    for v in confirmed_vulns:
+        s = v.get("severity", "medium")
+        by_sev[s] = by_sev.get(s, 0) + 1
+
+    risk_score = min(100, sum(SEVERITY_WEIGHTS.get(v.get("severity", "medium"), 2) for v in confirmed_vulns))
+
+    # Build the structured data payload for Claude
+    report_data = {
+        "target": target_url,
+        "hostname": hostname,
+        "date": datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC'),
+        "duration_seconds": int(duration),
+        "risk_score": risk_score,
+        "tech_stack": attack_surface.tech_stack,
+        "endpoints_count": len(attack_surface.endpoints),
+        "forms_count": len(attack_surface.forms),
+        "api_routes_count": len(attack_surface.api_routes),
+        "auth_flows_count": len(attack_surface.auth_flows),
+        "subdomains": [
+            {"name": s.get("subdomain", ""), "status": s.get("statusCode", "?")} if isinstance(s, dict)
+            else {"name": str(s), "status": "?"}
+            for s in attack_surface.subdomains
+        ],
+        "header_coverage": _compute_header_coverage(attack_surface),
+        "severity_counts": by_sev,
+        "confirmed_findings": confirmed,
+        "hypothesized_findings": hypothesized,
+        "raw_evidence": state.raw_evidence,
+        "sample_endpoints": [
+            {"path": ep.get("path"), "method": ep.get("method"), "status": ep.get("statusCode"), "auth": ep.get("authRequired")}
+            for ep in attack_surface.endpoints[:30]
+        ],
+    }
+
+    report_json = json.dumps(report_data, indent=2, default=str)[:25000]
+
+    system = """You are a senior penetration testing report writer producing a professional security assessment deliverable.
+
+Your report will be read by CTOs, CISOs, and engineering leads. It must be technically precise, evidence-based, and actionable.
+
+## Report Structure (follow this EXACTLY as markdown):
+
+### 1. Header Section
+Use a markdown table with: Target, Date, Duration, Method (Autonomous black-box), Risk Score (X/100)
+
+### 2. Executive Summary
+2-3 paragraphs. Cover: scope of assessment, methodology (autonomous black-box with browser agent crawling, subdomain enumeration, parallel vulnerability analysis), key findings overview, overall risk posture. Be specific — cite actual numbers (endpoints, subdomains, vulns by severity).
+
+### 3. Risk Matrix
+Markdown table with Severity, Count, CVSS Range. Use emoji indicators: 🔴 CRITICAL, 🟠 HIGH, 🟡 MEDIUM, 🔵 LOW.
+
+### 4. Reconnaissance Summary
+- Technology Stack (from detected tech)
+- Attack Surface table (endpoints, forms, API routes, auth flows, subdomains)
+- Live Subdomains with status codes (if any)
+- Security Header Coverage percentage
+
+### 5. Confirmed Findings (grouped by category)
+For EACH confirmed finding:
+- Finding ID (F-1, F-2...) with severity emoji and title
+- Metadata table: Severity with CVSS range, Endpoint, CWE
+- **Reproduction Steps**: Step-by-step how to reproduce (use curl commands or HTTP request format). Include the full URL, method, headers, and payload.
+- **Proof of Vulnerability**: What was observed in the response — cite HTTP status codes, specific response content, header values, or timing data from the raw evidence. Quote actual response snippets where available.
+- **Root Cause Analysis**: WHY this vulnerability exists — explain the underlying technical issue (e.g., "The server does not set the X-Frame-Options header because the CDN/reverse proxy is not configured to inject security headers on this route" or "The /callback endpoint follows redirects to arbitrary URLs without validating the destination against an allowlist").
+- **Business Impact**: What an attacker could achieve by exploiting this (data theft, session hijacking, phishing, etc.)
+- **Remediation**: Specific, actionable fix with code examples where appropriate.
+
+### 6. Hypothesized Vulnerabilities
+For EACH hypothesized finding:
+- Finding ID (H-1, H-2...) with severity emoji
+- Confidence percentage
+- What pattern was detected and why it's suspicious
+- How to manually verify this finding
+- Recommended remediation
+
+### 7. Recommendations
+Numbered, prioritized by severity. Tag as [IMMEDIATE], [SHORT-TERM], or [LONG-TERM]. Be specific to the actual findings — no generic boilerplate.
+
+## Rules:
+- Use ONLY evidence from the data provided. Never fabricate response content.
+- When quoting response data, use the raw_evidence field for actual HTTP response snippets.
+- Reproduction steps must use real URLs derived from the target and endpoint paths.
+- Root cause analysis should be specific to the tech stack and endpoint behavior observed.
+- Every finding MUST have reproduction steps, proof, root cause, impact, and remediation.
+- For security header findings, show the exact curl command to verify and the expected vs actual response.
+- Use proper markdown: tables, code blocks (```), bold, headers. The report will be rendered as markdown."""
+
+    prompt = f"Generate a comprehensive penetration test report from this scan data:\n\n{report_json}"
+
+    try:
+        report = await asyncio.to_thread(call_sonnet, prompt, system)
+        return report
+    except Exception as e:
+        print(f"[report-gen-error] Claude report generation failed: {e}, falling back to static report")
+        traceback.print_exc()
+        return _generate_report_fallback(target_url, attack_surface, confirmed_vulns, start_time, risk_score, by_sev)
+
+
+def _compute_header_coverage(attack_surface: AttackSurface) -> dict:
+    """Compute header coverage stats for report."""
+    ep_headers = attack_surface.endpoint_headers
+    if not ep_headers:
+        return {"endpoints_checked": 0, "coverage_pct": 0}
+    required = ["strict-transport-security", "x-content-type-options", "x-frame-options", "content-security-policy"]
+    present = 0
+    total = len(ep_headers) * len(required)
+    for path, hdrs in ep_headers.items():
+        present += sum(1 for h in required if h in hdrs)
+    return {
+        "endpoints_checked": len(ep_headers),
+        "coverage_pct": int(present / total * 100) if total else 0,
+        "present": present,
+        "total": total,
+    }
+
+
+def _generate_report_fallback(target_url: str, attack_surface: AttackSurface, confirmed_vulns: list, start_time: float, risk_score: int, by_sev: dict) -> str:
+    """Static fallback report if Claude generation fails."""
+    duration = time.time() - start_time
+    hostname = urlparse(target_url).hostname or target_url
     lines = [
-        "# Phantom Penetration Test Report",
+        f"# Phantom Security Assessment — {hostname}",
         "",
-        f"**Target:** {target_url}",
-        f"**Date:** {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
-        f"**Duration:** {duration:.0f} seconds",
-        f"**Method:** Fully autonomous black-box (no source code)",
-        f"**Endpoints Discovered:** {len(attack_surface.endpoints)}",
-        f"**Vulnerabilities Confirmed:** {len(confirmed_vulns)}",
-        "",
-    ]
-
-    if attack_surface.tech_stack:
-        lines.append("**Detected Technology:**")
-        for k, v in attack_surface.tech_stack.items():
-            lines.append(f"- {k}: {v}")
-        lines.append("")
-
-    lines.extend(["---", "", "## Executive Summary", ""])
-
-    if not confirmed_vulns:
-        lines.append("No confirmed vulnerabilities were found during this scan.")
-    else:
-        by_sev = {}
-        for v in confirmed_vulns:
-            s = v.get("severity", "medium")
-            by_sev[s] = by_sev.get(s, 0) + 1
-
-        lines.append(f"This assessment identified **{len(confirmed_vulns)} vulnerabilities**:")
-        for s in ["critical", "high", "medium", "low"]:
-            if by_sev.get(s):
-                lines.append(f"- {s.capitalize()}: {by_sev[s]}")
-
-    lines.extend(["", "---", "", "## Detailed Findings", ""])
-
-    for i, vuln in enumerate(confirmed_vulns, 1):
-        lines.extend([
-            f"### {i}. {vuln.get('vulnType', 'Unknown')} [{vuln.get('severity', 'medium').upper()}]",
-            "",
-            f"**Endpoint:** `{vuln.get('method', 'POST')} {vuln.get('endpoint', '?')}`",
-            f"**CWE:** {vuln.get('cwe', 'N/A')}",
-            "",
-            "**Payload:**",
-            "```",
-            str(vuln.get('payload', 'N/A')),
-            "```",
-            "",
-            f"**Evidence:** {vuln.get('proof', 'N/A')}",
-            "",
-            "---",
-            "",
-        ])
-
-    lines.extend([
-        "## Recommendations",
-        "",
-        "1. Address critical and high severity findings immediately",
-        "2. Implement input validation on all user-controlled parameters",
-        "3. Add security headers (HSTS, CSP, X-Frame-Options, X-Content-Type-Options)",
-        "4. Enable rate limiting on authentication endpoints",
-        "5. Review access controls on all API endpoints",
+        f"**Target:** `{target_url}`  ",
+        f"**Date:** {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}  ",
+        f"**Duration:** {duration:.0f}s  ",
+        f"**Risk Score:** {risk_score}/100  ",
         "",
         "---",
         "",
-        "*Report generated by Phantom — Autonomous Black-Box Pentesting*",
-    ])
-
+    ]
+    for i, v in enumerate(confirmed_vulns, 1):
+        sev = v.get("severity", "medium")
+        lines.extend([
+            f"### {SEVERITY_EMOJI.get(sev, '')} F-{i}: {v.get('vulnType', 'Unknown')} [{sev.upper()}]",
+            "",
+            f"**Endpoint:** `{v.get('method', 'GET')} {v.get('endpoint', '?')}`  ",
+            f"**CWE:** {v.get('cwe', 'N/A')}  ",
+            f"**Payload:** `{v.get('payload', 'N/A')}`  ",
+            f"**Evidence:** {v.get('proof', 'N/A')}  ",
+            "",
+        ])
+    lines.append(f"\n*Generated by Phantom — {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}*")
     return "\n".join(lines)
