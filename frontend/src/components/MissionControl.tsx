@@ -1,16 +1,11 @@
 import { useQuery } from 'convex/react'
 import { api } from '../../convex/_generated/api'
-import { useState, useEffect, useMemo, useCallback } from 'react'
-import Markdown from 'react-markdown'
-import AgentArena, { getAgentId } from './AgentArena'
-import AgentChat from './AgentChat'
-import CriticalAlert from './CriticalAlert'
+import { useState, useEffect, useMemo, useRef } from 'react'
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api'
 
 interface ScanEvent {
   type: string
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   payload: any
   timestamp: number
 }
@@ -19,28 +14,45 @@ interface Props {
   scanId: string
   targetUrl: string
   isReplay?: boolean
+  onBack: () => void
 }
 
-type Phase = 'recon' | 'analysis' | 'exploitation' | 'report' | 'complete'
+const AGENT_NAME_TO_ID: Record<string, string> = {
+  'Recon': 'recon',
+  'Injection Analyzer': 'injection',
+  'XSS Analyzer': 'xss',
+  'Auth Analyzer': 'auth',
+  'SSRF Analyzer': 'ssrf',
+  'IDOR Analyzer': 'idor',
+  'Architecture Analyzer': 'architecture',
+  'Header Analyzer': 'headers',
+  'Report Agent': 'report',
+}
 
-const PHASES: { id: Phase; label: string }[] = [
-  { id: 'recon', label: 'Recon' },
-  { id: 'analysis', label: 'Analysis' },
-  { id: 'exploitation', label: 'Exploitation' },
-  { id: 'report', label: 'Report' },
-]
+function getAgentColor(name: string): string {
+  const agentId = AGENT_NAME_TO_ID[name] || name.toLowerCase().replace(/\s+/g, '')
+  const colors: Record<string, string> = {
+    recon: '#60a5fa',
+    injection: '#ef4444',
+    xss: '#f97316',
+    auth: '#f59e0b',
+    ssrf: '#a78bfa',
+    idor: '#a78bfa',
+    architecture: '#6366f1',
+    headers: '#10b981',
+    report: '#22c55e',
+  }
+  return colors[agentId] || '#a1a1aa'
+}
 
-export default function MissionControl({ scanId, targetUrl, isReplay }: Props) {
+export default function MissionControl({ scanId, targetUrl, isReplay, onBack }: Props) {
   const rawEvents = useQuery(api.queries.getScanEvents, { scanId })
   const events: ScanEvent[] = (rawEvents ?? []) as ScanEvent[]
-  const scan = useQuery(api.queries.getScan, { scanId }) as { riskScore?: number } | null
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const [alertVuln, setAlertVuln] = useState<any>(null)
-  const [showReport, setShowReport] = useState(false)
-  const [report, setReport] = useState<string | null>(null)
-  const [activeTab, setActiveTab] = useState<'vulns' | 'report'>('vulns')
+  const scan = useQuery(api.queries.getScan, { scanId }) as { riskScore?: number; status?: string } | null
 
-  // Agent messages for arena + chat
+  const feedRef = useRef<HTMLDivElement>(null)
+
+  // Derive data from events
   const agentMessages = useMemo(() => {
     return events
       .filter((e: ScanEvent) => e.type === 'agent_message')
@@ -53,84 +65,7 @@ export default function MissionControl({ scanId, targetUrl, isReplay }: Props) {
       }))
   }, [events])
 
-  // Derive active/completed/vuln agents from events
-  const { activeAgents, completedAgents, vulnAgents } = useMemo(() => {
-    const active = new Set<string>()
-    const completed = new Set<string>()
-    const vuln = new Set<string>()
-
-    for (const e of events) {
-      if (e.type === 'agent_thought') {
-        const thought = e.payload?.thought || ''
-        const match = thought.match(/^\[(\w+)\]\s+(.+)/)
-        if (match) {
-          const agentName = match[1].toLowerCase()
-          const action = match[2]
-          if (action.includes('started') || action.includes('Analysis started')) {
-            active.add(agentName)
-          }
-          if (action.includes('complete') || action.includes('Analysis complete')) {
-            active.delete(agentName)
-            completed.add(agentName)
-          }
-        }
-        // Recon phases
-        if (thought.includes('Initializing') || thought.includes('black-box recon')) {
-          active.add('recon')
-        }
-        if (thought.includes('Launching') && thought.includes('parallel')) {
-          active.delete('recon')
-          completed.add('recon')
-        }
-        if (thought.includes('Generating report')) {
-          active.add('report')
-        }
-      }
-      if (e.type === 'agent_message') {
-        const fromId = getAgentId(e.payload?.from || '')
-        const toId = getAgentId(e.payload?.to || '')
-        if (fromId) active.add(fromId)
-        if (toId) active.add(toId)
-      }
-      if (e.type === 'vuln_confirmed') {
-        const vulnType = (e.payload?.vulnType || '').toLowerCase()
-        if (vulnType.includes('injection') || vulnType.includes('sql')) vuln.add('injection')
-        if (vulnType.includes('xss')) vuln.add('xss')
-        if (vulnType.includes('auth') || vulnType.includes('credential') || vulnType.includes('rate')) vuln.add('auth')
-        if (vulnType.includes('ssrf')) vuln.add('ssrf')
-        if (vulnType.includes('idor')) vuln.add('idor')
-        if (vulnType.includes('hypothesized') || vulnType.includes('architecture') || vulnType.includes('tier') || vulnType.includes('boundary') || vulnType.includes('workflow')) vuln.add('architecture')
-        if (vulnType.includes('inconsistent') || vulnType.includes('header')) vuln.add('headers')
-      }
-      if (e.type === 'scan_complete') {
-        active.clear()
-        completed.add('report')
-      }
-    }
-
-    return { activeAgents: active, completedAgents: completed, vulnAgents: vuln }
-  }, [events])
-
-  // Derive current phase
-  const currentPhase = useMemo((): Phase => {
-    const isComplete = events.some(e => e.type === 'scan_complete')
-    if (isComplete) return 'complete'
-
-    const hasReport = events.some(e =>
-      e.type === 'agent_thought' && (e.payload?.thought || '').includes('Generating report'))
-    if (hasReport) return 'report'
-
-    const hasAnalysis = events.some(e =>
-      e.type === 'agent_thought' && (e.payload?.thought || '').includes('parallel'))
-    if (hasAnalysis) return 'exploitation' // analysis and exploitation happen together
-
-    const hasEndpoints = events.some(e => e.type === 'endpoint_discovered')
-    if (hasEndpoints) return 'analysis'
-
-    return 'recon'
-  }, [events])
-
-  const confirmedVulns = useMemo(() => {
+  const vulns = useMemo(() => {
     return events
       .filter((e: ScanEvent) => e.type === 'vuln_confirmed')
       .map((e: ScanEvent) => e.payload)
@@ -142,270 +77,403 @@ export default function MissionControl({ scanId, targetUrl, isReplay }: Props) {
       .map((e: ScanEvent) => e.payload)
   }, [events])
 
-  const riskScore = useMemo(() => {
-    const scoreEvent = [...events]
-      .filter((e: ScanEvent) => e.type === 'risk_score_update')
-      .pop()
-    return scoreEvent?.payload?.score ?? scan?.riskScore ?? 0
+  const exploits = useMemo(() => {
+    return events
+      .filter((e: ScanEvent) => e.type === 'exploit_attempt')
+      .map((e: ScanEvent) => e.payload)
+  }, [events])
+
+  const thoughts = useMemo(() => {
+    return events
+      .filter((e: ScanEvent) => e.type === 'agent_thought')
+      .map((e: ScanEvent) => ({ thought: e.payload?.thought || '', timestamp: e.timestamp }))
+  }, [events])
+
+  const latestRisk = useMemo(() => {
+    const riskEvents = events.filter((e: ScanEvent) => e.type === 'risk_score_update')
+    if (riskEvents.length > 0) {
+      return riskEvents[riskEvents.length - 1].payload?.score ?? 0
+    }
+    return scan?.riskScore ?? 0
   }, [events, scan])
 
   const isComplete = events.some((e: ScanEvent) => e.type === 'scan_complete')
+  const isRunning = scan?.status === 'running'
 
-  // Fetch report when scan completes
-  const fetchReport = useCallback(async () => {
-    try {
-      const res = await fetch(`${API_BASE}/scans/${scanId}`)
-      const data = await res.json()
-      if (data.report) setReport(data.report)
-    } catch (e) {
-      console.error('Failed to fetch report:', e)
+  // Agent activity tracking
+  const lastActiveTime: Record<string, number> = useMemo(() => {
+    const times: Record<string, number> = {}
+    agentMessages.forEach(msg => {
+      const from = msg.from
+      if (!times[from] || msg.timestamp > times[from]) {
+        times[from] = msg.timestamp
+      }
+    })
+    return times
+  }, [agentMessages])
+
+  const isAgentActive = (name: string) => {
+    const last = lastActiveTime[name]
+    return last && (Date.now() - last < 10000)
+  }
+
+  const getLastThoughtForAgent = (agentKey: string): string => {
+    const agentNames: Record<string, string> = {
+      'RECON': '[Recon]',
+      'INJECTION': '[Injection]',
+      'XSS': '[XSS]',
+      'AUTH': '[Auth]',
+      'SSRF/IDOR': '[SSRF]|[IDOR]',
+      'REPORT': '[Report]',
     }
-  }, [scanId])
+    const pattern = agentNames[agentKey]
+    if (!pattern) return '—'
 
+    for (let i = thoughts.length - 1; i >= 0; i--) {
+      const thought = thoughts[i].thought
+      if (pattern.includes('|')) {
+        // Multiple patterns
+        const patterns = pattern.split('|')
+        if (patterns.some(p => thought.includes(p))) {
+          return thought.replace(/^\[.*?\]\s*/, '').slice(0, 40)
+        }
+      } else {
+        if (thought.includes(pattern)) {
+          return thought.replace(/^\[.*?\]\s*/, '').slice(0, 40)
+        }
+      }
+    }
+    return '—'
+  }
+
+  // Auto-scroll agent comms feed
   useEffect(() => {
-    if (isComplete && !report) {
-      fetchReport()
-      setShowReport(true)
+    if (feedRef.current) {
+      feedRef.current.scrollTo({ top: feedRef.current.scrollHeight, behavior: 'smooth' })
     }
-  }, [isComplete, report, fetchReport])
+  }, [agentMessages.length])
 
-  // Trigger critical alert on new high/critical vulns
-  useEffect(() => {
-    if (confirmedVulns.length === 0) return
-    const latest = confirmedVulns[confirmedVulns.length - 1]
-    if (latest.severity === 'critical' || latest.severity === 'high') {
-      setAlertVuln(latest)
-    }
-  }, [confirmedVulns.length])
+  // Severity summary
+  const severityCounts = useMemo(() => {
+    const counts = { critical: 0, high: 0, medium: 0, low: 0 }
+    vulns.forEach(v => {
+      const sev = v.severity?.toLowerCase()
+      if (sev === 'critical') counts.critical++
+      else if (sev === 'high') counts.high++
+      else if (sev === 'medium') counts.medium++
+      else if (sev === 'low') counts.low++
+    })
+    return counts
+  }, [vulns])
+
+  const riskColor = latestRisk === 0 ? '#52525b' : latestRisk <= 30 ? '#22c55e' : latestRisk <= 60 ? '#f59e0b' : '#ef4444'
 
   return (
-    <div className="min-h-screen bg-parallel-bg p-3 flex flex-col gap-3">
-      {/* Sticky Header */}
-      <header className="flex items-center justify-between px-4 py-2.5 bg-parallel-surface border border-parallel-border rounded-lg">
-        <div className="flex items-center gap-4">
-          <h1 className="text-xl font-bold text-parallel-red tracking-tight">PARALLEL</h1>
-          <span className="text-parallel-border">|</span>
-          <span className="text-parallel-text text-sm font-mono truncate max-w-[200px]">{targetUrl}</span>
+    <div className="flex flex-col h-screen bg-[#080808]">
+      {/* Top Bar */}
+      <div className="h-11 shrink-0 border-b border-[#1a1a1a] flex items-center px-4 gap-4">
+        {/* Left */}
+        <div className="flex items-center gap-3">
+          <button
+            onClick={onBack}
+            className="text-[#52525b] hover:text-white cursor-pointer font-terminal text-sm transition-colors"
+          >
+            ←
+          </button>
+          <div className="w-px h-4 bg-[#1a1a1a]" />
+          <span className="font-terminal text-xs text-[#a1a1aa] truncate max-w-xs">{targetUrl}</span>
         </div>
 
-        {/* Phase Pipeline */}
-        <div className="flex items-center gap-1">
-          {PHASES.map((phase, i) => {
-            const phaseIdx = PHASES.findIndex(p => p.id === currentPhase)
-            const thisIdx = i
-            const isDone = currentPhase === 'complete' || thisIdx < phaseIdx
-            const isActive = thisIdx === phaseIdx && currentPhase !== 'complete'
-
-            return (
-              <div key={phase.id} className="flex items-center gap-1">
-                {i > 0 && (
-                  <span className={`text-xs ${isDone ? 'text-parallel-green' : 'text-parallel-border'}`}>→</span>
-                )}
-                <span className={`text-xs px-2 py-0.5 rounded font-medium transition-all ${
-                  isDone
-                    ? 'bg-parallel-green/20 text-parallel-green'
-                    : isActive
-                    ? 'bg-parallel-amber/20 text-parallel-amber animate-pulse'
-                    : 'text-parallel-muted'
-                }`}>
-                  {isDone ? '✓ ' : ''}{phase.label}
-                </span>
-              </div>
-            )
-          })}
-        </div>
-
-        {/* Stats */}
-        <div className="flex items-center gap-4">
-          {isReplay && (
-            <span className="text-xs bg-parallel-amber/20 text-parallel-amber px-2 py-1 rounded uppercase tracking-wider">
-              Replay
+        {/* Middle - Risk Score */}
+        <div className="flex-1 flex justify-center">
+          <div className="flex items-center gap-1">
+            <span className="font-terminal text-xs text-[#52525b]">RISK&nbsp;</span>
+            <span className="font-terminal text-sm font-semibold" style={{ color: riskColor }}>
+              {latestRisk}
             </span>
+            <span className="font-terminal text-xs text-[#52525b]">/100</span>
+          </div>
+        </div>
+
+        {/* Right */}
+        <div className="flex items-center gap-3">
+          <div className="flex items-center gap-1.5 font-terminal text-xs">
+            <div className={`w-2 h-2 rounded-full ${isRunning ? 'bg-red-500 pulse' : isComplete ? 'bg-green-500' : 'bg-[#27272a]'}`} />
+            <span className={isRunning ? 'text-red-400' : isComplete ? 'text-green-400' : 'text-[#52525b]'}>
+              {isRunning ? 'SCANNING' : isComplete ? 'COMPLETE' : 'IDLE'}
+            </span>
+          </div>
+
+          {isComplete && (
+            <button
+              onClick={() => window.open(`${API_BASE}/reports/${scanId}/download`)}
+              className="font-terminal text-[10px] px-2.5 py-1 border border-[#1a1a1a] text-[#a1a1aa] hover:border-[#2a2a2a] hover:text-white rounded cursor-pointer transition-colors"
+            >
+              DOWNLOAD REPORT
+            </button>
           )}
-          <div className="flex items-center gap-2">
-            <span className="text-parallel-muted text-xs">{endpoints.length} endpoints</span>
-            <span className="text-parallel-border">|</span>
-            <span className="text-parallel-muted text-xs">{confirmedVulns.length} vulns</span>
-            <span className="text-parallel-border">|</span>
-            <span className={`text-sm font-bold font-mono ${
-              riskScore >= 60 ? 'text-parallel-red' :
-              riskScore >= 30 ? 'text-parallel-amber' :
-              riskScore > 0 ? 'text-parallel-green' :
-              'text-parallel-muted'
-            }`}>
-              {riskScore}
-            </span>
-          </div>
-          <span className={`text-xs px-2 py-1 rounded uppercase tracking-wider ${
-            isComplete
-              ? 'bg-parallel-green/20 text-parallel-green'
-              : 'bg-parallel-amber/20 text-parallel-amber animate-pulse'
-          }`}>
-            {isComplete ? 'Complete' : 'Scanning'}
-          </span>
-        </div>
-      </header>
-
-      {/* Main 2-Panel Layout */}
-      <div className="flex-1 flex gap-3 min-h-0">
-        {/* Left: Agent Arena (60%) */}
-        <div className="w-[60%] bg-parallel-surface border border-parallel-border rounded-lg overflow-hidden flex flex-col">
-          <div className="px-3 py-2 border-b border-parallel-border flex items-center gap-2 shrink-0">
-            <div className="w-2 h-2 rounded-full bg-parallel-blue"></div>
-            <span className="text-xs text-parallel-muted uppercase tracking-wider">Agent Arena</span>
-            <span className="text-xs text-parallel-muted ml-auto">
-              {activeAgents.size} active / {completedAgents.size} done
-            </span>
-          </div>
-          <div className="flex-1 min-h-0">
-            <AgentArena
-              messages={agentMessages}
-              activeAgents={activeAgents}
-              completedAgents={completedAgents}
-              vulnAgents={vulnAgents}
-            />
-          </div>
-        </div>
-
-        {/* Right: Agent Chat (40%) */}
-        <div className="w-[40%] bg-parallel-surface border border-parallel-border rounded-lg overflow-hidden flex flex-col">
-          <AgentChat messages={agentMessages} />
         </div>
       </div>
 
-      {/* Results Panel — visible when vulns found or scan complete */}
-      {(confirmedVulns.length > 0 || isComplete) && (
-        <div className={`bg-parallel-surface border border-parallel-border rounded-lg overflow-hidden transition-all ${
-          showReport ? 'max-h-[500px]' : 'max-h-[200px]'
-        }`}>
-          {/* Tab header */}
-          <div className="px-4 py-2 border-b border-parallel-border flex items-center gap-4">
-            <button
-              onClick={() => { setActiveTab('vulns'); setShowReport(true) }}
-              className={`text-xs uppercase tracking-wider font-medium transition-colors ${
-                activeTab === 'vulns' ? 'text-parallel-red' : 'text-parallel-muted hover:text-parallel-text'
-              }`}
-            >
-              Vulnerabilities ({confirmedVulns.length})
-            </button>
-            {isComplete && (
-              <>
-                <button
-                  onClick={() => { setActiveTab('report'); setShowReport(true) }}
-                  className={`text-xs uppercase tracking-wider font-medium transition-colors ${
-                    activeTab === 'report' ? 'text-parallel-blue' : 'text-parallel-muted hover:text-parallel-text'
-                  }`}
-                >
-                  Report
-                </button>
-                <a
-                  href={`${API_BASE}/reports/${scanId}/download`}
-                  download
-                  className="text-xs uppercase tracking-wider font-medium text-parallel-muted hover:text-parallel-green transition-colors flex items-center gap-1"
-                >
-                  ↓ Download .md
-                </a>
-              </>
-            )}
-            <button
-              onClick={() => setShowReport(!showReport)}
-              className="ml-auto text-parallel-muted hover:text-parallel-text text-xs transition-colors"
-            >
-              {showReport ? '▼ Collapse' : '▲ Expand'}
-            </button>
+      {/* Main Content */}
+      <div className="flex-1 flex overflow-hidden">
+        {/* Left Sidebar */}
+        <div className="w-56 shrink-0 border-r border-[#1a1a1a] flex flex-col overflow-hidden">
+          {/* Agents Section */}
+          <div className="px-3 pt-3 pb-3 border-b border-[#1a1a1a]">
+            <div className="font-terminal text-[10px] text-[#a1a1aa] mb-2 tracking-widest">AGENTS</div>
+
+            {/* Recon */}
+            <div className="flex items-start gap-2 mb-2">
+              <div className={`w-1.5 h-1.5 rounded-full mt-1 shrink-0 ${isAgentActive('Recon') ? 'bg-green-500 pulse' : 'bg-[#27272a]'}`} />
+              <div>
+                <div className="font-terminal text-[10px] text-[#e4e4e7]">RECON</div>
+                <div className="font-terminal text-[10px] text-[#71717a] truncate w-40">
+                  {getLastThoughtForAgent('RECON')}
+                </div>
+              </div>
+            </div>
+
+            {/* Injection */}
+            <div className="flex items-start gap-2 mb-2">
+              <div className={`w-1.5 h-1.5 rounded-full mt-1 shrink-0 ${isAgentActive('Injection Analyzer') ? 'bg-green-500 pulse' : 'bg-[#27272a]'}`} />
+              <div>
+                <div className="font-terminal text-[10px] text-[#e4e4e7]">INJECTION</div>
+                <div className="font-terminal text-[10px] text-[#71717a] truncate w-40">
+                  {getLastThoughtForAgent('INJECTION')}
+                </div>
+              </div>
+            </div>
+
+            {/* XSS */}
+            <div className="flex items-start gap-2 mb-2">
+              <div className={`w-1.5 h-1.5 rounded-full mt-1 shrink-0 ${isAgentActive('XSS Analyzer') ? 'bg-green-500 pulse' : 'bg-[#27272a]'}`} />
+              <div>
+                <div className="font-terminal text-[10px] text-[#e4e4e7]">XSS</div>
+                <div className="font-terminal text-[10px] text-[#71717a] truncate w-40">
+                  {getLastThoughtForAgent('XSS')}
+                </div>
+              </div>
+            </div>
+
+            {/* Auth */}
+            <div className="flex items-start gap-2 mb-2">
+              <div className={`w-1.5 h-1.5 rounded-full mt-1 shrink-0 ${isAgentActive('Auth Analyzer') ? 'bg-green-500 pulse' : 'bg-[#27272a]'}`} />
+              <div>
+                <div className="font-terminal text-[10px] text-[#e4e4e7]">AUTH</div>
+                <div className="font-terminal text-[10px] text-[#71717a] truncate w-40">
+                  {getLastThoughtForAgent('AUTH')}
+                </div>
+              </div>
+            </div>
+
+            {/* SSRF/IDOR */}
+            <div className="flex items-start gap-2 mb-2">
+              <div className={`w-1.5 h-1.5 rounded-full mt-1 shrink-0 ${isAgentActive('SSRF Analyzer') || isAgentActive('IDOR Analyzer') ? 'bg-green-500 pulse' : 'bg-[#27272a]'}`} />
+              <div>
+                <div className="font-terminal text-[10px] text-[#e4e4e7]">SSRF/IDOR</div>
+                <div className="font-terminal text-[10px] text-[#71717a] truncate w-40">
+                  {getLastThoughtForAgent('SSRF/IDOR')}
+                </div>
+              </div>
+            </div>
+
+            {/* Report */}
+            <div className="flex items-start gap-2 mb-2">
+              <div className={`w-1.5 h-1.5 rounded-full mt-1 shrink-0 ${isAgentActive('Report Agent') ? 'bg-green-500 pulse' : 'bg-[#27272a]'}`} />
+              <div>
+                <div className="font-terminal text-[10px] text-[#e4e4e7]">REPORT</div>
+                <div className="font-terminal text-[10px] text-[#71717a] truncate w-40">
+                  {getLastThoughtForAgent('REPORT')}
+                </div>
+              </div>
+            </div>
           </div>
 
-          {showReport && (
-            <div className="p-4 overflow-y-auto max-h-[450px]">
-              {activeTab === 'vulns' && (
-                <div className="space-y-2">
-                  {confirmedVulns.length === 0 ? (
-                    <span className="text-parallel-muted text-xs">No vulnerabilities confirmed.</span>
-                  ) : (
-                    confirmedVulns.map((v: any, i: number) => (
-                      <div key={i} className="flex items-start gap-3 p-3 bg-parallel-bg rounded-lg border border-parallel-border">
-                        <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded shrink-0 mt-0.5 ${
-                          v.severity === 'critical' ? 'bg-red-900/40 text-red-400' :
-                          v.severity === 'high' ? 'bg-red-900/20 text-red-400' :
-                          v.severity === 'medium' ? 'bg-amber-900/20 text-amber-400' :
-                          'bg-gray-800 text-gray-400'
-                        }`}>
-                          {v.severity}
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="text-parallel-text text-sm font-medium">
-                            {v.vulnType || v.type}
-                          </div>
-                          <div className="text-parallel-muted text-xs font-mono mt-0.5">
-                            {v.method} {v.endpoint}
-                          </div>
-                          {v.proof && (
-                            <div className="text-parallel-muted text-xs mt-1 opacity-70">
-                              {v.proof}
-                            </div>
-                          )}
-                        </div>
-                        {v.cwe && (
-                          <span className="text-[10px] text-parallel-muted font-mono shrink-0">{v.cwe}</span>
-                        )}
-                      </div>
-                    ))
-                  )}
-                </div>
-              )}
+          {/* Attack Surface */}
+          <div className="px-3 pt-3 flex-1 overflow-y-auto">
+            <div className="font-terminal text-[10px] text-[#a1a1aa] mb-2 tracking-widest">
+              SURFACE <span className="text-[#71717a]">({endpoints.length})</span>
+            </div>
 
-              {activeTab === 'report' && (
-                <div className="report-content">
-                  {report ? (
-                    <Markdown
-                      components={{
-                        h1: ({ children }) => <h1 className="text-xl font-bold text-parallel-text mb-4 pb-2 border-b border-parallel-border">{children}</h1>,
-                        h2: ({ children }) => <h2 className="text-lg font-semibold text-parallel-text mt-6 mb-3 pb-1 border-b border-parallel-border/50">{children}</h2>,
-                        h3: ({ children }) => <h3 className="text-sm font-semibold text-parallel-text mt-4 mb-2">{children}</h3>,
-                        h4: ({ children }) => {
-                          const text = String(children)
-                          const isCritical = text.includes('🔴')
-                          const isHigh = text.includes('🟠')
-                          return <h4 className={`text-sm font-semibold mt-4 mb-2 ${isCritical ? 'text-red-400' : isHigh ? 'text-orange-400' : 'text-parallel-text'}`}>{children}</h4>
-                        },
-                        p: ({ children }) => <p className="text-xs text-parallel-text/85 leading-relaxed mb-2">{children}</p>,
-                        strong: ({ children }) => <strong className="text-parallel-text font-semibold">{children}</strong>,
-                        code: ({ children, className }) => {
-                          const isBlock = className?.includes('language-')
-                          if (isBlock) {
-                            return <code className="block bg-parallel-bg rounded p-3 text-xs font-mono text-parallel-amber mb-2 overflow-x-auto">{children}</code>
-                          }
-                          return <code className="bg-parallel-bg px-1.5 py-0.5 rounded text-xs font-mono text-parallel-amber">{children}</code>
-                        },
-                        pre: ({ children }) => <pre className="bg-parallel-bg rounded-lg p-3 mb-3 overflow-x-auto border border-parallel-border">{children}</pre>,
-                        table: ({ children }) => <table className="w-full text-xs mb-3 border-collapse">{children}</table>,
-                        thead: ({ children }) => <thead className="border-b border-parallel-border">{children}</thead>,
-                        th: ({ children }) => <th className="text-left py-1.5 px-2 text-parallel-muted font-medium text-[11px] uppercase tracking-wider">{children}</th>,
-                        td: ({ children }) => <td className="py-1.5 px-2 text-parallel-text/85 border-b border-parallel-border/30">{children}</td>,
-                        ul: ({ children }) => <ul className="list-disc list-inside text-xs text-parallel-text/85 mb-2 space-y-0.5">{children}</ul>,
-                        ol: ({ children }) => <ol className="list-decimal list-inside text-xs text-parallel-text/85 mb-2 space-y-1">{children}</ol>,
-                        li: ({ children }) => <li className="leading-relaxed">{children}</li>,
-                        blockquote: ({ children }) => <blockquote className="border-l-2 border-parallel-amber/50 pl-3 my-2 text-xs text-parallel-muted italic">{children}</blockquote>,
-                        hr: () => <hr className="border-parallel-border/50 my-4" />,
-                        a: ({ href, children }) => <a href={href} target="_blank" rel="noopener noreferrer" className="text-parallel-blue underline hover:text-parallel-text transition-colors">{children}</a>,
-                      }}
-                    >
-                      {report}
-                    </Markdown>
-                  ) : (
-                    <span className="text-parallel-muted text-xs">Loading report...</span>
-                  )}
+            {endpoints.length === 0 ? (
+              <div className="font-terminal text-[10px] text-[#71717a]">awaiting recon...</div>
+            ) : (
+              <>
+                {endpoints.slice(-40).reverse().map((ep, i) => {
+                  const method = ep.method || 'GET'
+                  const path = ep.path || '/'
+                  const methodColors: Record<string, string> = {
+                    GET: 'text-blue-400 bg-blue-500/10',
+                    POST: 'text-green-400 bg-green-500/10',
+                    PUT: 'text-amber-400 bg-amber-500/10',
+                    DELETE: 'text-red-400 bg-red-500/10',
+                  }
+                  const methodClass = methodColors[method] || 'text-[#71717a] bg-[#18181c]'
+                  return (
+                    <div key={i} className="flex items-center gap-1.5 mb-1 slide-up">
+                      <span className={`font-terminal text-[9px] px-1 rounded ${methodClass}`}>
+                        {method}
+                      </span>
+                      <span className="font-terminal text-[10px] text-[#71717a] truncate">{path}</span>
+                    </div>
+                  )
+                })}
+                {endpoints.length > 40 && (
+                  <div className="font-terminal text-[10px] text-[#71717a]">+{endpoints.length - 40} more</div>
+                )}
+              </>
+            )}
+          </div>
+
+          {/* Sandbox Placeholder */}
+          <div className="border-t border-[#1a1a1a] px-3 py-3 shrink-0">
+            <div className="font-terminal text-[10px] text-[#a1a1aa] mb-1.5 tracking-widest">SANDBOX</div>
+            <div className="border border-dashed border-[#1a1a1a] rounded p-2 text-center">
+              <div className="font-terminal text-[9px] text-[#71717a]">LIVE EXPLOIT</div>
+              <div className="font-terminal text-[9px] text-[#52525b]">coming soon</div>
+            </div>
+          </div>
+        </div>
+
+        {/* Center Panel - Agent Communications */}
+        <div className="flex-1 flex flex-col border-r border-[#1a1a1a]">
+          {/* Agent Comms Header */}
+          <div className="flex-1 overflow-y-auto p-4">
+            <div className="flex items-center justify-between mb-3">
+              <span className="font-terminal text-[10px] text-[#a1a1aa] tracking-widest">AGENT COMMUNICATIONS</span>
+              {isRunning && (
+                <span className="flex items-center gap-1.5 font-terminal text-[10px] text-red-400">
+                  <span className="w-1.5 h-1.5 rounded-full bg-red-500 pulse" />
+                  LIVE
+                </span>
+              )}
+            </div>
+
+            {/* Messages Feed */}
+            <div ref={feedRef} className="space-y-1.5">
+              {agentMessages.length === 0 ? (
+                <div className="font-terminal text-[10px] text-[#71717a]">
+                  awaiting agent communications<span className="blink">▊</span>
+                </div>
+              ) : (
+                agentMessages.map((msg, i) => {
+                  const time = new Date(msg.timestamp).toLocaleTimeString('en-US', { hour12: false })
+                  const fromColor = getAgentColor(msg.from)
+                  const borderClass = msg.messageType === 'alert' ? 'border-l-2 border-red-500/50 pl-2' : msg.messageType === 'finding' ? 'border-l-2 border-amber-500/50 pl-2' : 'pl-2'
+
+                  return (
+                    <div key={i} className={`mb-1.5 slide-up ${borderClass}`}>
+                      <span className="font-terminal text-[10px] text-[#52525b]">[{time}]&nbsp;</span>
+                      <span className="font-terminal text-[10px] font-medium" style={{ color: fromColor }}>{msg.from}</span>
+                      <span className="font-terminal text-[10px] text-[#52525b]">&nbsp;→&nbsp;</span>
+                      <span className="font-terminal text-[10px] text-[#71717a]">{msg.to}</span>
+                      <span className="font-terminal text-[10px] text-[#a1a1aa]">:&nbsp;{msg.message}</span>
+                    </div>
+                  )
+                })
+              )}
+            </div>
+          </div>
+
+          {/* Exploit Log */}
+          <div className="h-36 shrink-0 border-t border-[#1a1a1a] p-3 overflow-y-auto">
+            <div className="font-terminal text-[10px] text-[#a1a1aa] mb-2 tracking-widest">EXPLOIT LOG</div>
+            {exploits.length === 0 ? (
+              <span className="font-terminal text-[10px] text-[#71717a]">no exploits attempted</span>
+            ) : (
+              exploits.slice(-20).reverse().map((exploit, i) => {
+                const success = exploit.success
+                return (
+                  <div key={i} className="font-terminal text-[10px] mb-0.5">
+                    {success ? (
+                      <span className="text-green-400">✓</span>
+                    ) : (
+                      <span className="text-[#52525b]">✗</span>
+                    )}
+                    <span className="text-[#71717a]"> {exploit.method || 'POST'} </span>
+                    <span className={success ? 'text-[#e4e4e7]' : 'text-[#71717a]'}>{exploit.endpoint}</span>
+                    <span className="text-[#52525b]"> — </span>
+                    <span className={success ? 'text-amber-500' : 'text-[#52525b]'}>{exploit.payload ? String(exploit.payload).slice(0, 30) : ''}</span>
+                  </div>
+                )
+              })
+            )}
+          </div>
+        </div>
+
+        {/* Right Panel - Findings */}
+        <div className="w-72 shrink-0 flex flex-col overflow-hidden">
+          <div className="px-3 pt-3 flex-1 overflow-y-auto">
+            <div className="flex items-center justify-between mb-3">
+              <span className="font-terminal text-[10px] text-[#a1a1aa] tracking-widest">
+                FINDINGS <span className="text-[#71717a]">({vulns.length})</span>
+              </span>
+              {vulns.length > 0 && (
+                <div className="font-terminal text-[9px]">
+                  {severityCounts.critical > 0 && <span className="text-red-400">{severityCounts.critical} CRIT</span>}
+                  {severityCounts.high > 0 && <span className="text-orange-400 ml-1">{severityCounts.high} HIGH</span>}
                 </div>
               )}
             </div>
-          )}
-        </div>
-      )}
 
-      {/* Critical Alert Overlay */}
-      {alertVuln && (
-        <CriticalAlert vuln={alertVuln} onDismiss={() => setAlertVuln(null)} />
-      )}
+            {vulns.length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center text-center">
+                <div className="font-terminal text-[10px] text-[#71717a] mb-1">NO FINDINGS</div>
+                <div className="font-terminal text-[9px] text-[#52525b]">
+                  {isRunning ? 'scan in progress...' : 'initialize a scan to begin'}
+                </div>
+              </div>
+            ) : (
+              vulns.slice().reverse().map((vuln, i) => {
+                const severity = vuln.severity?.toLowerCase() || 'low'
+                const severityClass =
+                  severity === 'critical' ? 'bg-red-500/10 text-red-400 border-red-500/20' :
+                  severity === 'high' ? 'bg-orange-500/10 text-orange-400 border-orange-500/20' :
+                  severity === 'medium' ? 'bg-amber-500/10 text-amber-400 border-amber-500/20' :
+                  'bg-blue-500/10 text-blue-400 border-blue-500/20'
+
+                return (
+                  <div key={i} className="mb-2 p-3 rounded bg-[#0e0e0e] border border-[#1a1a1a] slide-up hover:border-[#242424] cursor-default transition-colors">
+                    <div className="flex items-center gap-2 mb-1.5">
+                      <span className={`font-terminal text-[9px] px-1.5 py-0.5 rounded border uppercase ${severityClass}`}>
+                        {severity}
+                      </span>
+                      <span className="font-terminal text-xs text-[#e4e4e7] font-medium">{vuln.vulnType}</span>
+                    </div>
+                    <div className="font-terminal text-[10px] text-[#a1a1aa] mb-1">
+                      {vuln.method} {vuln.endpoint}
+                    </div>
+                    <div className="font-terminal text-[10px] text-[#71717a] leading-relaxed">
+                      {vuln.proof ? vuln.proof.slice(0, 90) + (vuln.proof.length > 90 ? '...' : '') : ''}
+                    </div>
+                    <div className="mt-1.5 flex items-center justify-between">
+                      {vuln.cwe && (
+                        <span className="font-terminal text-[9px] text-[#52525b] border border-[#1a1a1a] px-1 rounded">{vuln.cwe}</span>
+                      )}
+                      <span className="font-terminal text-[9px] text-[#52525b]">{vuln.payload ? String(vuln.payload).slice(0, 20) : ''}</span>
+                    </div>
+                  </div>
+                )
+              })
+            )}
+          </div>
+
+          {/* Live Exploitation Placeholder */}
+          <div className="border-t border-[#1a1a1a] px-3 py-3 shrink-0">
+            <div className="font-terminal text-[10px] text-[#a1a1aa] mb-2 tracking-widest">
+              LIVE EXPLOITATION
+            </div>
+            <div className="border border-dashed border-[#1a1a1a] rounded p-3">
+              <div className="font-terminal text-[9px] text-[#71717a] leading-relaxed">
+                When a vulnerability is confirmed, an AI agent will<br />
+                exploit it live in an isolated sandbox environment.
+              </div>
+              <div className="font-terminal text-[9px] text-[#52525b] mt-2">— coming next —</div>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   )
 }
