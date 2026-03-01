@@ -315,6 +315,175 @@ VULN_INTEL: dict[str, dict] = {
             {"criteria": "CC6.1", "title": "Logical and Physical Access Controls", "detail": "OS-level access gained through injection"},
         ],
     },
+    "CWE-943": {
+        "name": "NoSQL Injection",
+        "cvss": {"min": 7.5, "max": 9.8, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"},
+        "cves": [
+            {"id": "CVE-2021-22911", "desc": "Rocket.Chat NoSQL injection enabling admin account takeover", "cvss": 9.8},
+            {"id": "CVE-2023-22894", "desc": "Strapi NoSQL injection via filters parameter", "cvss": 8.8},
+            {"id": "CVE-2021-20736", "desc": "Mercari API NoSQL injection exposing user data", "cvss": 7.5},
+        ],
+        "remediation": "Sanitize all user inputs before passing to NoSQL queries. Use parameterized queries or ODM methods (Mongoose .find() with explicit fields). Never pass raw user input to $where, $regex, or $gt operators.",
+        "iso27001": [
+            {"control": "A.14.2.5", "title": "Secure system engineering principles", "detail": "NoSQL query construction not parameterized"},
+            {"control": "A.14.2.1", "title": "Secure development policy", "detail": "Input validation absent for NoSQL operators"},
+        ],
+        "hipaa": [
+            {"section": "§164.312(a)(1)", "title": "Access Control", "detail": "NoSQL injection enables unauthorized database access"},
+        ],
+        "soc2": [
+            {"criteria": "CC6.1", "title": "Logical and Physical Access Controls", "detail": "Database access controls bypassed via NoSQL injection"},
+        ],
+    },
+    "CWE-611": {
+        "name": "XML External Entity (XXE)",
+        "cvss": {"min": 7.5, "max": 9.8, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:L/A:L"},
+        "cves": [
+            {"id": "CVE-2024-29847", "desc": "Ivanti Endpoint Manager XXE to RCE via deserialization", "cvss": 9.8},
+            {"id": "CVE-2023-37979", "desc": "WordPress Ninja Forms XXE via file upload", "cvss": 8.8},
+            {"id": "CVE-2021-21975", "desc": "VMware vRealize Operations Manager SSRF via XXE", "cvss": 7.5},
+        ],
+        "remediation": "Disable external entity processing in all XML parsers. Set XMLReader features: disallow-doctype-decl=true, external-general-entities=false. Use JSON instead of XML where possible.",
+        "iso27001": [
+            {"control": "A.14.2.5", "title": "Secure system engineering principles", "detail": "XML parser allows external entity resolution"},
+        ],
+        "hipaa": [
+            {"section": "§164.312(a)(1)", "title": "Access Control", "detail": "XXE can exfiltrate files containing ePHI from server"},
+        ],
+        "soc2": [
+            {"criteria": "CC6.1", "title": "Logical and Physical Access Controls", "detail": "XML parsing bypasses file system access controls"},
+        ],
+    },
+    "CWE-601": {
+        "name": "Open Redirect",
+        "cvss": {"min": 4.7, "max": 6.1, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"},
+        "cves": [
+            {"id": "CVE-2024-22319", "desc": "IBM MQ open redirect enabling phishing attacks", "cvss": 6.1},
+            {"id": "CVE-2023-45287", "desc": "Dell PowerScale OneFS open redirect via login page", "cvss": 5.4},
+            {"id": "CVE-2023-3128", "desc": "Grafana open redirect via OAuth flow", "cvss": 9.4},
+        ],
+        "remediation": "Validate redirect URLs against an allowlist of trusted domains. Use relative paths for internal redirects. Never use user input directly in Location headers without validation.",
+        "iso27001": [
+            {"control": "A.14.2.5", "title": "Secure system engineering principles", "detail": "Redirect destination not validated against allowlist"},
+        ],
+        "hipaa": [
+            {"section": "§164.312(a)(1)", "title": "Access Control", "detail": "Open redirect can facilitate credential phishing"},
+        ],
+        "soc2": [
+            {"criteria": "CC6.1", "title": "Logical and Physical Access Controls", "detail": "URL redirect not restricted to authorized destinations"},
+        ],
+    },
+    "CWE-1321": {
+        "name": "Prototype Pollution",
+        "cvss": {"min": 6.1, "max": 9.8, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"},
+        "cves": [
+            {"id": "CVE-2022-21824", "desc": "Node.js prototype pollution via console.table properties", "cvss": 8.2},
+            {"id": "CVE-2021-25928", "desc": "Prototype pollution in safe-flat allowing RCE", "cvss": 9.8},
+            {"id": "CVE-2020-28498", "desc": "elliptic npm package prototype pollution enabling key recovery", "cvss": 6.8},
+        ],
+        "remediation": "Freeze Object.prototype using Object.freeze(). Use Map instead of plain objects for user-controlled data. Validate and sanitize __proto__ and constructor keys in all input. Use libraries like lodash with prototype pollution protection.",
+        "iso27001": [
+            {"control": "A.14.2.5", "title": "Secure system engineering principles", "detail": "Object prototype modification not prevented"},
+        ],
+        "hipaa": [
+            {"section": "§164.312(a)(1)", "title": "Access Control", "detail": "Prototype pollution can escalate to RCE or auth bypass"},
+        ],
+        "soc2": [
+            {"criteria": "CC6.1", "title": "Logical and Physical Access Controls", "detail": "Object-level access controls polluted via prototype chain"},
+        ],
+    },
+    "CWE-347": {
+        "name": "Improper JWT Verification",
+        "cvss": {"min": 7.5, "max": 9.8, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N"},
+        "cves": [
+            {"id": "CVE-2022-23529", "desc": "jsonwebtoken npm package algorithm confusion enabling token forgery", "cvss": 9.8},
+            {"id": "CVE-2022-39227", "desc": "python-jwt token forgery via JSON string confusion", "cvss": 9.1},
+            {"id": "CVE-2024-21683", "desc": "Atlassian Confluence JWT bypass to RCE", "cvss": 8.8},
+        ],
+        "remediation": "Always specify and validate the expected JWT algorithm server-side (never trust alg from token header). Use strong secrets (256+ bits) for HMAC. Validate all standard claims (exp, iss, aud). Use well-maintained JWT libraries.",
+        "iso27001": [
+            {"control": "A.9.4.2", "title": "Secure log-on procedures", "detail": "JWT verification can be bypassed via algorithm confusion"},
+        ],
+        "hipaa": [
+            {"section": "§164.312(d)", "title": "Person or Entity Authentication", "detail": "JWT bypass enables impersonation of authenticated users"},
+        ],
+        "soc2": [
+            {"criteria": "CC6.1", "title": "Logical and Physical Access Controls", "detail": "Token verification insufficient to prevent forgery"},
+            {"criteria": "CC6.2", "title": "User Authentication", "detail": "JWT algorithm not enforced server-side"},
+        ],
+    },
+    "CWE-521": {
+        "name": "Weak Password Requirements",
+        "cvss": {"min": 5.3, "max": 7.5, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"},
+        "cves": [
+            {"id": "CVE-2023-34960", "desc": "Chamilo LMS default credentials enabling admin access", "cvss": 9.8},
+            {"id": "CVE-2024-1708", "desc": "ConnectWise ScreenConnect default admin password bypass", "cvss": 8.4},
+        ],
+        "remediation": "Enforce minimum password length (12+ chars). Require complexity or check against breached password lists (HaveIBeenPwned). Remove all default credentials before deployment. Implement account lockout after failed attempts.",
+        "iso27001": [
+            {"control": "A.9.2.4", "title": "Management of secret authentication information", "detail": "Weak or default credentials in use"},
+        ],
+        "hipaa": [
+            {"section": "§164.312(d)", "title": "Person or Entity Authentication", "detail": "Weak credentials allow unauthorized ePHI access"},
+        ],
+        "soc2": [
+            {"criteria": "CC6.1", "title": "Logical and Physical Access Controls", "detail": "Password policy insufficient to prevent brute force"},
+        ],
+    },
+    "CWE-307": {
+        "name": "Missing Rate Limiting",
+        "cvss": {"min": 5.3, "max": 7.5, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"},
+        "cves": [
+            {"id": "CVE-2023-38646", "desc": "Metabase missing rate limiting on setup endpoint enabling RCE", "cvss": 9.8},
+            {"id": "CVE-2022-35914", "desc": "GLPI rate limiting bypass on authentication endpoint", "cvss": 9.8},
+        ],
+        "remediation": "Implement rate limiting on all authentication endpoints (max 5-10 attempts per minute). Use exponential backoff after failed attempts. Deploy account lockout after 10 consecutive failures. Consider CAPTCHA for suspicious patterns.",
+        "iso27001": [
+            {"control": "A.9.4.2", "title": "Secure log-on procedures", "detail": "No rate limiting on authentication endpoints"},
+        ],
+        "hipaa": [
+            {"section": "§164.312(a)(1)", "title": "Access Control", "detail": "Brute force attacks not prevented by rate limiting"},
+        ],
+        "soc2": [
+            {"criteria": "CC6.1", "title": "Logical and Physical Access Controls", "detail": "Brute force protection absent"},
+        ],
+    },
+    "CWE-538": {
+        "name": "Sensitive File Exposure",
+        "cvss": {"min": 7.5, "max": 9.1, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"},
+        "cves": [
+            {"id": "CVE-2024-23897", "desc": "Jenkins arbitrary file read via CLI argument parsing", "cvss": 9.8},
+            {"id": "CVE-2023-22527", "desc": "Atlassian Confluence file read via template injection", "cvss": 10.0},
+        ],
+        "remediation": "Block access to sensitive files (.env, .git, backups) via web server rules. Never serve configuration files through the web root. Use .htaccess or nginx deny rules for sensitive paths.",
+        "iso27001": [
+            {"control": "A.14.2.5", "title": "Secure system engineering principles", "detail": "Sensitive configuration files exposed via web server"},
+        ],
+        "hipaa": [
+            {"section": "§164.312(a)(1)", "title": "Access Control", "detail": "Sensitive files accessible without authentication"},
+        ],
+        "soc2": [
+            {"criteria": "CC6.1", "title": "Logical and Physical Access Controls", "detail": "File access controls not enforced for sensitive paths"},
+        ],
+    },
+    "CWE-284": {
+        "name": "Improper Access Control",
+        "cvss": {"min": 7.5, "max": 9.8, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"},
+        "cves": [
+            {"id": "CVE-2023-46747", "desc": "F5 BIG-IP access control bypass leading to RCE", "cvss": 9.8},
+            {"id": "CVE-2024-0204", "desc": "Fortra GoAnywhere MFT admin access bypass", "cvss": 9.8},
+        ],
+        "remediation": "Implement defense-in-depth access controls at every layer. Verify authorization on every request, not just at the UI level. Use role-based access control (RBAC) with least-privilege principles.",
+        "iso27001": [
+            {"control": "A.9.4.1", "title": "Information access restriction", "detail": "Access controls insufficient or bypassable"},
+        ],
+        "hipaa": [
+            {"section": "§164.312(a)(1)", "title": "Access Control", "detail": "Access control bypass enables unauthorized data access"},
+        ],
+        "soc2": [
+            {"criteria": "CC6.1", "title": "Logical and Physical Access Controls", "detail": "Access control mechanisms can be circumvented"},
+        ],
+    },
 }
 
 # Vuln type fallback mapping when CWE is missing
@@ -359,6 +528,38 @@ VULNTYPE_TO_CWE: dict[str, str] = {
     "os command": "CWE-78",
     "rce": "CWE-78",
     "remote code execution": "CWE-78",
+    "nosql injection": "CWE-943",
+    "nosql": "CWE-943",
+    "mongodb injection": "CWE-943",
+    "xxe": "CWE-611",
+    "xml external entity": "CWE-611",
+    "xml injection": "CWE-611",
+    "open redirect": "CWE-601",
+    "url redirect": "CWE-601",
+    "redirect": "CWE-601",
+    "prototype pollution": "CWE-1321",
+    "__proto__": "CWE-1321",
+    "jwt": "CWE-347",
+    "jwt bypass": "CWE-347",
+    "jwt algorithm": "CWE-347",
+    "algorithm confusion": "CWE-347",
+    "weak credentials": "CWE-521",
+    "weak password": "CWE-521",
+    "default credentials": "CWE-521",
+    "default password": "CWE-521",
+    "rate limiting": "CWE-307",
+    "missing rate limit": "CWE-307",
+    "brute force": "CWE-307",
+    "sensitive file": "CWE-538",
+    "file exposure": "CWE-538",
+    ".env exposure": "CWE-538",
+    ".git exposure": "CWE-538",
+    "actuator": "CWE-538",
+    "exploit chain": "CWE-284",
+    "access control": "CWE-284",
+    "template injection": "CWE-89",
+    "ssti": "CWE-89",
+    "ldap injection": "CWE-89",
 }
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}

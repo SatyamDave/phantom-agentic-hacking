@@ -1,6 +1,11 @@
 .env
+.env.local
 node_modules/
 dist/
 __pycache__/
 *.pyc
 .venv/
+
+# Generated scan artifacts
+backend/proofs/
+backend/test_screenshot.png
