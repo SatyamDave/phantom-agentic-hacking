@@ -66,8 +66,11 @@ interface Props {
 
 // ── component ─────────────────────────────────────────────────────────────────
 
-export default function PoCPage({ scanId, targetUrl, onBack }: Props) {
+export default function PoCPage({ scanId, targetUrl: targetUrlProp, onBack }: Props) {
   const rawEvents = useQuery(api.queries.getScanEvents, { scanId })
+  const scan = useQuery(api.queries.getScan, { scanId }) as { targetUrl?: string } | null
+  // Use scan record's targetUrl as source of truth, fall back to prop
+  const targetUrl = (scan?.targetUrl && scan.targetUrl.startsWith('http')) ? scan.targetUrl : targetUrlProp
   const events = (rawEvents ?? []) as any[]
 
   // ── findings: vuln_confirmed excluding sandbox demos ─────────────────────

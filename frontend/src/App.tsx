@@ -41,6 +41,14 @@ function AppInner() {
   const [isStarting, setIsStarting] = useState(false)
 
   const sessions = useQuery(api.queries.listSessions, {})
+  const scanRecord = useQuery(api.queries.getScan, scanId ? { scanId } : 'skip') as { targetUrl?: string } | null | undefined
+
+  // Restore targetUrl from Convex scan record if not set locally
+  useEffect(() => {
+    if (!targetUrl && scanRecord?.targetUrl) {
+      setTargetUrl(scanRecord.targetUrl)
+    }
+  }, [scanRecord, targetUrl])
 
   // Deep linking
   useEffect(() => {
