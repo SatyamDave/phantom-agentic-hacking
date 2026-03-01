@@ -20,7 +20,11 @@ export const emitScanEvent = mutation({
       v.literal("analyzer_complete"),
       v.literal("recon_summary"),
       v.literal("http_request"),
-      v.literal("claude_reasoning")
+      v.literal("claude_reasoning"),
+      v.literal("proof_started"),
+      v.literal("proof_screenshot"),
+      v.literal("proof_complete"),
+      v.literal("proof_network")
     ),
     payload: v.any(),
     timestamp: v.number(),

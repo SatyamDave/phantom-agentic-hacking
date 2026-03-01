@@ -5,10 +5,11 @@ import MissionControl from './components/MissionControl'
 import SessionView from './components/SessionView'
 import BreachPage from './components/BreachPage'
 import PoCPage from './components/PoCPage'
+import FindingsPage from './components/FindingsPage'
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api'
 
-type Mode = 'home' | 'scan' | 'research' | 'breach' | 'poc'
+type Mode = 'home' | 'scan' | 'research' | 'breach' | 'poc' | 'findings'
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { error: string | null }> {
   state = { error: null as string | null }
@@ -116,6 +117,17 @@ function AppInner() {
     )
   }
 
+  // Findings page
+  if (mode === 'findings' && scanId) {
+    return (
+      <FindingsPage
+        scanId={scanId}
+        targetUrl={targetUrl || 'Target'}
+        onBack={() => setMode('scan')}
+      />
+    )
+  }
+
   // PoC replay mode
   if (mode === 'poc' && scanId) {
     return (
@@ -137,6 +149,7 @@ function AppInner() {
         onBack={() => { setMode('home'); setScanId(null) }}
         onBreachDemo={() => setMode('breach')}
         onPoCDemo={() => setMode('poc')}
+        onFindings={() => setMode('findings')}
       />
     )
   }
@@ -462,10 +475,19 @@ function CyberpunkHomePage({
         </div>
 
         {/* Footer */}
-        <div className="text-center border-t border-[#1a1a1a] pt-4">
+        <div className="text-center border-t border-[#1a1a1a] pt-4 flex items-center justify-center gap-4">
           <span className="font-terminal text-[10px] text-[#27272a]">
             PHANTOM v0.1.0 — Built by Udaya, Satyam, Varun
           </span>
+          <div className="flex items-center gap-1.5 px-2 py-0.5 rounded border border-[#1a1a1a]">
+            <svg width="10" height="10" viewBox="0 0 24 24" fill="none">
+              <path d="M12 2L2 7l10 5 10-5-10-5z" fill="#f97316" opacity="0.8"/>
+              <path d="M2 17l10 5 10-5" stroke="#f97316" strokeWidth="2" fill="none" opacity="0.6"/>
+              <path d="M2 12l10 5 10-5" stroke="#f97316" strokeWidth="2" fill="none" opacity="0.8"/>
+            </svg>
+            <span className="font-terminal text-[8px] text-[#52525b]">Real-time by</span>
+            <span className="font-terminal text-[8px] text-[#f97316]">Convex</span>
+          </div>
         </div>
       </div>
     </div>

@@ -205,7 +205,7 @@ async def _stream_screenshots(page, scan_id: str, vuln_index: int):
     try:
         while True:
             try:
-                screenshot_bytes = await page.screenshot()
+                screenshot_bytes = await page.screenshot(type='jpeg', quality=70)
                 b64 = base64.b64encode(screenshot_bytes).decode()
                 await emit_scan_event(scan_id, "proof_screenshot", {
                     "vulnIndex": vuln_index,
@@ -299,6 +299,32 @@ async def _prove_single(browser, vuln: dict, index: int, scan_id: str, target_ur
     )
     page = await context.new_page()
 
+    # Passive network capture — our own "DevTools" data
+    network_log = []
+
+    def on_request(request):
+        network_log.append({
+            "type": "request",
+            "url": request.url,
+            "method": request.method,
+            "headers": dict(request.headers),
+            "postData": request.post_data,
+            "timestamp": time.time() * 1000,
+            "resourceType": request.resource_type,
+        })
+
+    def on_response(response):
+        network_log.append({
+            "type": "response",
+            "url": response.url,
+            "status": response.status,
+            "headers": dict(response.headers),
+            "timestamp": time.time() * 1000,
+        })
+
+    page.on("request", on_request)
+    page.on("response", on_response)
+
     exec_success = False
     try:
         target = vuln.get("endpoint", "/")
@@ -341,6 +367,16 @@ async def _prove_single(browser, vuln: dict, index: int, scan_id: str, target_ur
         print(f"[proof-worker] Playwright execution error: {e}", file=sys.stderr)
         exec_success = False
     finally:
+        # Emit captured network log as our custom "DevTools" data
+        if network_log:
+            try:
+                await emit_scan_event(scan_id, "proof_network", {
+                    "vulnIndex": index,
+                    "entries": network_log[:50],
+                    "vulnType": vuln.get("vulnType", ""),
+                }, time.time() * 1000)
+            except Exception:
+                pass
         await context.close()
 
     video_path = None
@@ -353,6 +389,7 @@ async def _prove_single(browser, vuln: dict, index: int, scan_id: str, target_ur
         "video_path": video_path,
         "screenshots": screenshots,
         "playwright_steps": playwright_steps,
+        "network_log": network_log[:50],
     }
 
 

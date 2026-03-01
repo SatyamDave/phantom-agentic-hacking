@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from routes.scans import router as scans_router
 from routes.reports import router as reports_router
 from routes.sessions import router as sessions_router
+from routes.findings import router as findings_router
 
 load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))
 
@@ -38,7 +39,8 @@ async def check_api_key(request: Request, call_next):
     if _api_key and request.url.path not in ("/health", "/docs", "/openapi.json"):
         provided = request.headers.get("X-API-Key", "")
         if provided != _api_key:
-            return HTTPException(status_code=401, detail="Invalid or missing API key")
+            from starlette.responses import JSONResponse
+            return JSONResponse(status_code=401, content={"detail": "Invalid or missing API key"})
     return await call_next(request)
 
 
@@ -93,6 +95,7 @@ def validate_url_not_internal(url: str) -> str:
 # Pentesting routes (existing)
 app.include_router(scans_router, prefix="/scans", tags=["scans"])
 app.include_router(reports_router, prefix="/reports", tags=["reports"])
+app.include_router(findings_router, prefix="/findings", tags=["findings"])
 
 # Research swarm routes (new)
 app.include_router(sessions_router, prefix="/sessions", tags=["sessions"])
@@ -101,6 +104,36 @@ app.include_router(sessions_router, prefix="/sessions", tags=["sessions"])
 @app.get("/health")
 async def health():
     return {"status": "ok", "service": "parallel"}
+
+
+# --- Proof artifact serving ---
+from fastapi.responses import FileResponse
+from pathlib import Path
+
+_PROOF_DIR = Path(__file__).parent / "proofs"
+
+
+@app.get("/proofs/{scan_id}/vuln_{index}/video")
+async def get_proof_video(scan_id: str, index: int):
+    """Serve the recorded Playwright proof video for a vulnerability."""
+    video_dir = _PROOF_DIR / scan_id / f"vuln_{index}_video"
+    if not video_dir.exists():
+        raise HTTPException(status_code=404, detail="No video found")
+    videos = list(video_dir.glob("*.webm"))
+    if not videos:
+        raise HTTPException(status_code=404, detail="No video found")
+    return FileResponse(videos[0], media_type="video/webm")
+
+
+@app.get("/proofs/{scan_id}/vuln_{index}/{phase}.png")
+async def get_proof_screenshot(scan_id: str, index: int, phase: str):
+    """Serve before/after proof screenshots."""
+    if phase not in ("before", "after"):
+        raise HTTPException(status_code=400, detail="Phase must be 'before' or 'after'")
+    path = _PROOF_DIR / scan_id / f"vuln_{index}_{phase}.png"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Screenshot not found")
+    return FileResponse(path, media_type="image/png")
 
 
 class ReplayRequest(BaseModel):

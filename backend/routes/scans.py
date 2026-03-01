@@ -6,23 +6,52 @@ import time
 import json
 import traceback
 from datetime import datetime
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from scan_engine import run_scan
 from convex_client import emit_scan_event
 
 router = APIRouter()
 
-# In-memory store
+# In-memory store (bounded to prevent DoS)
+_MAX_SCANS = 100
 scan_store: dict = {}
 event_store: dict = {}
+
+
+def _evict_old_scans():
+    """Evict oldest completed scans when store exceeds limit."""
+    if len(scan_store) <= _MAX_SCANS:
+        return
+    completed = sorted(
+        [(k, v) for k, v in scan_store.items() if v.get("status") in ("complete", "failed")],
+        key=lambda x: x[1].get("startedAt", ""),
+    )
+    for scan_id, _ in completed[:len(scan_store) - _MAX_SCANS]:
+        scan_store.pop(scan_id, None)
+        event_store.pop(scan_id, None)
 
 
 class ScanRequest(BaseModel):
     url: str
     email: str = "demo@example.com"
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, v: str) -> str:
+        v = v.strip()
+        if not v.startswith("http://") and not v.startswith("https://"):
+            v = "https://" + v
+        parsed = urlparse(v)
+        if not parsed.hostname:
+            raise ValueError("Invalid URL: no hostname")
+        # Block obviously dangerous schemes
+        if parsed.scheme not in ("http", "https"):
+            raise ValueError(f"Scheme '{parsed.scheme}' not allowed")
+        return v
 
 
 class ScanResponse(BaseModel):
@@ -44,6 +73,7 @@ async def start_scan(request: ScanRequest):
     scan_id = str(uuid.uuid4())[:12]
     target_url = _normalize_url(request.url)
 
+    _evict_old_scans()
     scan_store[scan_id] = {
         "scanId": scan_id,
         "targetUrl": target_url,
@@ -66,6 +96,7 @@ async def start_scan(request: ScanRequest):
                 "vulnCount": result.get("vulnCount", 0),
                 "riskScore": result.get("riskScore", 0),
                 "report": result.get("report"),
+                "findings": result.get("findings", []),
                 "completedAt": datetime.utcnow().isoformat(),
             })
             print(f"[scan] Scan {scan_id} complete: {result.get('vulnCount', 0)} vulns", flush=True)
@@ -73,7 +104,7 @@ async def start_scan(request: ScanRequest):
             print(f"[scan] Scan {scan_id} failed: {e}", flush=True)
             traceback.print_exc()
             scan_store[scan_id]["status"] = "failed"
-            scan_store[scan_id]["error"] = str(e)
+            scan_store[scan_id]["error"] = "Scan failed. Check server logs for details."
 
     # Use asyncio.create_task for proper background execution
     asyncio.create_task(_run())

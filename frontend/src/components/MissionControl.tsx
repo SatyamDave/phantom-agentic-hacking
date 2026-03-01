@@ -4,6 +4,7 @@ import { useState, useEffect, useMemo, useRef } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import ExploitTerminal from './ExploitTerminal'
 import BrowserFeed from './BrowserFeed'
+import ProofViewer from './ProofViewer'
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api'
 
@@ -20,6 +21,7 @@ interface Props {
   onBack: () => void
   onBreachDemo: () => void
   onPoCDemo: () => void
+  onFindings?: () => void
 }
 
 const AGENT_NAME_TO_ID: Record<string, string> = {
@@ -60,9 +62,9 @@ const ANALYZER_CONFIG: Record<string, { color: string; icon: string }> = {
   'Architecture': { color: '#6366f1', icon: '🏗' },
 }
 
-type CenterView = 'warroom' | 'arena' | 'feed' | 'network'
+type CenterView = 'warroom' | 'arena' | 'feed' | 'network' | 'proof'
 
-export default function MissionControl({ scanId, targetUrl, isReplay, onBack, onBreachDemo, onPoCDemo }: Props) {
+export default function MissionControl({ scanId, targetUrl, isReplay, onBack, onBreachDemo, onPoCDemo, onFindings }: Props) {
   const rawEvents = useQuery(api.queries.getScanEvents, { scanId })
   const events: ScanEvent[] = (rawEvents ?? []) as ScanEvent[]
   const scan = useQuery(api.queries.getScan, { scanId }) as { riskScore?: number; status?: string } | null
@@ -248,6 +250,14 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
     if (hasScreenshots && centerView === 'warroom') setCenterView('feed')
   }, [hasScreenshots])
 
+  const hasProofs = useMemo(() =>
+    events.some(e => e.type === 'proof_started' || e.type === 'proof_screenshot'), [events])
+
+  // Auto-switch to proof tab when proofs start
+  useEffect(() => {
+    if (hasProofs && centerView !== 'proof') setCenterView('proof')
+  }, [hasProofs])
+
   // Severity summary
   const severityCounts = useMemo(() => {
     const counts = { critical: 0, high: 0, medium: 0, low: 0 }
@@ -351,6 +361,18 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
 
         {/* Right */}
         <div className="flex items-center gap-3">
+          {/* Convex real-time indicator */}
+          <div className="flex items-center gap-1.5 px-2 py-0.5 rounded border border-[#1a1a1a] bg-[#0a0a0a]">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" className="shrink-0">
+              <path d="M12 2L2 7l10 5 10-5-10-5z" fill="#f97316" opacity="0.8"/>
+              <path d="M2 17l10 5 10-5" stroke="#f97316" strokeWidth="2" fill="none" opacity="0.6"/>
+              <path d="M2 12l10 5 10-5" stroke="#f97316" strokeWidth="2" fill="none" opacity="0.8"/>
+            </svg>
+            <span className="font-terminal text-[8px] text-[#f97316]">CONVEX</span>
+            <span className="font-terminal text-[8px] text-[#52525b]">{events.length}</span>
+            {isRunning && <div className="w-1 h-1 rounded-full bg-[#f97316] animate-pulse" />}
+          </div>
+
           <div className="flex items-center gap-1.5 font-terminal text-xs">
             <div className={`w-2 h-2 rounded-full ${isRunning ? 'bg-red-500 pulse' : isComplete ? 'bg-green-500' : 'bg-[#27272a]'}`} />
             <span className={isRunning ? 'text-red-400' : isComplete ? 'text-green-400' : 'text-[#52525b]'}>
@@ -360,6 +382,14 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
 
           {isComplete && (
             <div className="flex items-center gap-2">
+              {onFindings && (
+                <button
+                  onClick={onFindings}
+                  className="font-terminal text-[10px] px-2.5 py-1 border border-violet-500/30 text-violet-400 hover:bg-violet-500/10 rounded cursor-pointer transition-colors"
+                >
+                  FINDINGS →
+                </button>
+              )}
               <button
                 onClick={onPoCDemo}
                 className="font-terminal text-[10px] px-2.5 py-1 border border-cyan-500/30 text-cyan-400 hover:bg-cyan-500/10 rounded cursor-pointer transition-colors"
@@ -517,9 +547,10 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
             <div className="flex items-center gap-1">
               {([
                 { id: 'warroom' as CenterView, label: 'WAR ROOM', color: 'text-red-400 bg-red-500/10 border-red-500/20', dot: activeAnalyzers > 0 },
-                { id: 'arena' as CenterView, label: 'AGENT ARENA', color: 'text-[#22c55e] bg-green-500/10 border-green-500/20' },
+                { id: 'arena' as CenterView, label: 'ACTIVITY', color: 'text-[#22c55e] bg-green-500/10 border-green-500/20' },
                 { id: 'feed' as CenterView, label: 'BROWSER', color: 'text-cyan-400 bg-cyan-500/10 border-cyan-500/20', dot: hasScreenshots },
                 { id: 'network' as CenterView, label: 'NETWORK', color: 'text-amber-400 bg-amber-500/10 border-amber-500/20', dot: httpRequests.length > 0 },
+                { id: 'proof' as CenterView, label: 'PROOF', color: 'text-purple-400 bg-purple-500/10 border-purple-500/20', dot: hasProofs },
               ]).map(tab => (
                 <button
                   key={tab.id}
@@ -756,229 +787,111 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
             <BrowserFeed events={events} isRunning={isRunning} />
           )}
 
-          {/* 8-bit Arena World */}
-          {centerView === 'arena' &&
-          <div className="flex-1 relative overflow-hidden" style={{ imageRendering: 'pixelated' }}>
-            {/* Pixel grid background */}
-            <div className="absolute inset-0" style={{
-              backgroundImage: `
-                repeating-linear-gradient(0deg, transparent, transparent 15px, #0f0f0f 15px, #0f0f0f 16px),
-                repeating-linear-gradient(90deg, transparent, transparent 15px, #0f0f0f 15px, #0f0f0f 16px)
-              `
-            }} />
+          {/* Proof Viewer */}
+          {centerView === 'proof' && (
+            <ProofViewer events={events} scanId={scanId} isRunning={isRunning} />
+          )}
 
-            {agentMessages.length === 0 ? (
-              <div className="absolute inset-0 flex items-center justify-center">
+          {/* Agent Activity Feed */}
+          {centerView === 'arena' && (
+          <div className="flex-1 overflow-y-auto p-3" ref={feedRef}>
+            <div className="font-terminal text-[10px] text-[#a1a1aa] mb-2 tracking-widest flex items-center gap-2">
+              AGENT ACTIVITY
+              <span className="text-[#52525b]">{agentMessages.length + thoughts.length} events</span>
+              {isRunning && <div className="w-1 h-1 bg-red-500 animate-pulse rounded-full" />}
+            </div>
+
+            {agentMessages.length === 0 && thoughts.length === 0 ? (
+              <div className="flex items-center justify-center h-32">
                 <div className="text-center">
-                  <div className="font-terminal text-[10px] text-[#3f3f46] mb-2">
-                    WAITING FOR AGENTS<span className="blink">...</span>
-                  </div>
-                  <div className="w-16 h-1 bg-[#1a1a1a] mx-auto" />
+                  <div className="font-terminal text-[10px] text-[#3f3f46] mb-1">WAITING FOR AGENTS...</div>
+                  <div className="w-16 h-0.5 bg-[#1a1a1a] mx-auto" />
                 </div>
               </div>
             ) : (
-              <>
-                {/* Central Target Site */}
-                <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-0">
-                  <motion.div
-                    animate={{ scale: isRunning ? [1, 1.05, 1] : 1 }}
-                    transition={{ repeat: Infinity, duration: 2 }}
-                    className="relative w-20 h-20"
-                  >
-                    <div className="absolute inset-0 border-2 border-[#1a1a1a] bg-[#050505] rounded flex flex-col p-2 gap-1 overflow-hidden">
-                      <div className="flex gap-1">
-                        <div className={`w-1 h-1 bg-green-500 ${isRunning ? 'animate-pulse' : ''}`} />
-                        <div className="w-full h-[1px] bg-[#1a1a1a] mt-[2px]" />
-                      </div>
-                      <div className="flex-1 border border-[#1a1a1a] flex flex-col p-1 gap-1">
-                        <div className="w-full h-1 bg-[#101010]" />
-                        <div className="w-[80%] h-1 bg-[#101010]" />
-                        <div className="w-full h-1 bg-[#101010]" />
-                      </div>
-                      <div className="flex justify-between">
-                        <div className="w-1 h-1 bg-blue-500/50" />
-                        <div className="w-1 h-1 bg-blue-500/50" />
-                        <div className="w-1 h-1 bg-blue-500/50" />
-                      </div>
-                    </div>
-                    <div className="absolute -inset-4 border border-cyan-500/10 rounded-full animate-reverse-spin" />
-                    <div className="absolute -inset-2 border-2 border-cyan-500/5 rounded-full animate-spin-slow" />
-                  </motion.div>
-                </div>
-
-                {/* Packet Animations */}
-                <AnimatePresence>
-                  {(() => {
-                    const latestMsg = agentMessages[agentMessages.length - 1]
-                    if (!latestMsg || Date.now() - latestMsg.timestamp > 3000) return null
-
-                    const agents = ['Recon', 'Injection', 'XSS', 'Auth', 'SSRF', 'Report']
-                    const activeIdx = agents.findIndex(a => latestMsg.from.includes(a))
-                    if (activeIdx === -1) return null
-
-                    const angle = (activeIdx * 2 * Math.PI) / agents.length - Math.PI / 2
-                    const startX = 50 + 35 * Math.cos(angle)
-                    const startY = 50 + 35 * Math.sin(angle)
-
-                    return [1, 2, 3].map(i => (
-                      <motion.div
-                        key={`${latestMsg.timestamp}-${i}`}
-                        initial={{ left: `${startX}%`, top: `${startY}%`, opacity: 1, scale: 1 }}
-                        animate={{ left: '50%', top: '50%', opacity: 0, scale: 0.2 }}
-                        transition={{ duration: 1, delay: i * 0.2, ease: "linear" }}
-                        className="absolute w-1.5 h-1.5 z-10"
-                        style={{ backgroundColor: getAgentColor(latestMsg.from) }}
-                      />
-                    ))
-                  })()}
-                </AnimatePresence>
-
-                {/* Fixed agent positions in a circle */}
+              <div className="space-y-1">
+                {/* Merge agent_messages and agent_thoughts into a unified timeline */}
                 {(() => {
-                  const agents = ['Recon', 'Injection', 'XSS', 'Auth', 'SSRF', 'Report']
-                  const centerX = 50
-                  const centerY = 50
-                  const radius = 35
+                  const allActivity = [
+                    ...agentMessages.map(m => ({
+                      type: 'message' as const,
+                      agent: m.from,
+                      text: m.message,
+                      messageType: m.messageType,
+                      timestamp: m.timestamp,
+                    })),
+                    ...thoughts.map(t => ({
+                      type: 'thought' as const,
+                      agent: 'Phantom',
+                      text: t.thought,
+                      messageType: 'thought',
+                      timestamp: t.timestamp,
+                    })),
+                    ...claudeReasoning.map(r => ({
+                      type: 'reasoning' as const,
+                      agent: r.analyzer,
+                      text: r.message,
+                      messageType: r.phase,
+                      timestamp: r.timestamp,
+                    })),
+                  ].sort((a, b) => a.timestamp - b.timestamp)
 
-                  const agentStates = agents.reduce((acc, agentName) => {
-                    const messages = agentMessages.filter(m => m.from.includes(agentName))
-                    const lastMsg = messages[messages.length - 1]
-                    acc[agentName] = lastMsg || null
-                    return acc
-                  }, {} as Record<string, typeof agentMessages[0] | null>)
-
-                  return agents.map((agentName, idx) => {
-                    const angle = (idx * 2 * Math.PI) / agents.length - Math.PI / 2
-                    const x = centerX + radius * Math.cos(angle)
-                    const y = centerY + radius * Math.sin(angle)
-
-                    const agentColor = getAgentColor(agentName + ' Analyzer')
-                    const msg = agentStates[agentName]
-                    const isActive = msg && agentMessages[agentMessages.length - 1]?.from === msg.from
-                    const isThinking = msg && /beginning|analyzing|received/i.test(msg.message)
-                    const isVuln = msg && /critical|high|confirmed/i.test(msg.message.toLowerCase())
-                    const agentIsComplete = msg && /complete/i.test(msg.message)
+                  return allActivity.slice(-80).map((item, i) => {
+                    const agentColor = getAgentColor(item.agent)
+                    const isVuln = /critical|high|confirmed|vulnerable/i.test(item.text)
+                    const isError = /error|fail|exception/i.test(item.text)
+                    const isSuccess = /complete|success|done|finished/i.test(item.text)
 
                     return (
-                      <div
-                        key={agentName}
-                        className="absolute"
-                        style={{ left: `${x}%`, top: `${y}%`, transform: 'translate(-50%, -50%)' }}
+                      <motion.div
+                        key={`${item.timestamp}-${i}`}
+                        initial={{ opacity: 0, x: -8 }}
+                        animate={{ opacity: 1, x: 0 }}
+                        transition={{ duration: 0.15 }}
+                        className={`flex items-start gap-2 px-2 py-1.5 rounded ${
+                          isVuln ? 'bg-red-500/5 border border-red-500/20' :
+                          isError ? 'bg-orange-500/5 border border-orange-500/10' :
+                          isSuccess ? 'bg-green-500/5 border border-green-500/10' :
+                          'bg-[#0e0e0e] border border-[#141414]'
+                        }`}
                       >
-                        {/* Vulnerability explosion effect */}
-                        {isVuln && isActive && (
-                          <div className="absolute -top-12 left-1/2 -translate-x-1/2 z-20">
-                            {Array.from({ length: 8 }).map((_, i) => (
-                              <div
-                                key={i}
-                                className="absolute w-1.5 h-1.5 bg-red-500 animate-ping"
-                                style={{
-                                  left: `${Math.cos((i * Math.PI) / 4) * 16}px`,
-                                  top: `${Math.sin((i * Math.PI) / 4) * 16}px`,
-                                  animationDelay: `${i * 0.1}s`
-                                }}
-                              />
-                            ))}
-                            <div className="relative w-8 h-8 flex items-center justify-center">
-                              <span className="text-red-500 text-2xl animate-bounce">⚠</span>
-                            </div>
-                          </div>
-                        )}
+                        {/* Agent indicator */}
+                        <div className="flex items-center gap-1.5 shrink-0 w-24">
+                          <div className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: agentColor }} />
+                          <span className="font-terminal text-[9px] truncate" style={{ color: agentColor }}>
+                            {item.agent.replace(' Analyzer', '').replace(' Agent', '')}
+                          </span>
+                        </div>
 
-                        {/* Speech/Thought bubble */}
-                        <AnimatePresence>
-                          {msg && isActive && (
-                            <motion.div
-                              initial={{ scale: 0, opacity: 0, y: 10 }}
-                              animate={{ scale: 1, opacity: 1, y: 0 }}
-                              exit={{ scale: 0, opacity: 0, y: 10 }}
-                              className="absolute -top-24 left-1/2 -translate-x-1/2 w-40 z-10"
-                            >
-                              {isThinking ? (
-                                <div className="relative">
-                                  <div className="absolute bottom-0 left-8 w-1 h-1 bg-white/60 rounded-full" />
-                                  <div className="absolute bottom-1 left-10 w-1.5 h-1.5 bg-white/60 rounded-full" />
-                                  <div className="w-full bg-[#0a0a0a]/95 border-2 border-[#1a1a1a] rounded-2xl p-2 text-center backdrop-blur-sm shadow-xl">
-                                    <div className="font-terminal text-[9px] text-[#a1a1aa]">
-                                      <span className="animate-pulse">thinking...</span>
-                                    </div>
-                                  </div>
-                                </div>
-                              ) : (
-                                <div className="relative">
-                                  <div className="absolute bottom-0 left-1/2 -translate-x-1/2 w-0 h-0 border-l-[6px] border-r-[6px] border-t-[10px] border-transparent border-t-[#1a1a1a]" />
-                                  <div className="bg-[#0a0a0a]/95 border-2 border-[#1a1a1a] rounded-lg p-2 backdrop-blur-sm shadow-xl">
-                                    <div className="font-terminal text-[8px] text-[#e4e4e7] leading-tight max-h-16 overflow-hidden">
-                                      {msg.message.length > 80 ? msg.message.slice(0, 77) + '...' : msg.message}
-                                    </div>
-                                  </div>
-                                </div>
-                              )}
-                            </motion.div>
-                          )}
-                        </AnimatePresence>
+                        {/* Type badge */}
+                        <span className={`font-terminal text-[7px] px-1 py-px rounded shrink-0 ${
+                          item.type === 'reasoning' ? 'bg-blue-500/10 text-blue-400' :
+                          item.type === 'thought' ? 'bg-purple-500/10 text-purple-400' :
+                          item.messageType === 'response' ? 'bg-green-500/10 text-green-400' :
+                          'bg-[#1a1a1a] text-[#52525b]'
+                        }`}>
+                          {item.type === 'reasoning' ? 'AI' :
+                           item.type === 'thought' ? 'SYS' :
+                           item.messageType === 'response' ? 'RES' : 'REQ'}
+                        </span>
 
-                        {/* 8-bit Robot Character */}
-                        <motion.div
-                          animate={{ y: [0, -2, 0] }}
-                          transition={{ repeat: Infinity, duration: 2, ease: "easeInOut", delay: idx * 0.3 }}
-                          className="relative"
-                        >
-                          <div className="absolute -top-4 left-1/2 -translate-x-1/2 whitespace-nowrap">
-                            <div className="font-terminal text-[8px] px-1.5 py-0.5 rounded" style={{
-                              color: agentColor,
-                              backgroundColor: `${agentColor}10`,
-                              border: `1px solid ${agentColor}30`
-                            }}>
-                              {agentName}
-                            </div>
-                          </div>
-
-                          <div className={`grid grid-cols-16 grid-rows-16 gap-[0.5px] w-16 h-16 transition-all ${isActive ? 'scale-110 brightness-125' : 'scale-100 opacity-60'}`}
-                            style={{ imageRendering: 'pixelated' }}>
-                            <div className="col-start-8 col-span-2 row-start-1 row-span-2" style={{ backgroundColor: agentColor, opacity: 0.6 }} />
-                            <div className="col-start-8 col-span-2 row-start-1" style={{ backgroundColor: agentColor }} />
-                            <div className="col-start-5 col-span-8 row-start-3 row-span-4" style={{ backgroundColor: agentColor, opacity: 0.9 }} />
-                            <div className="col-start-6 col-span-2 row-start-4 row-span-2 bg-black" />
-                            <div className="col-start-11 col-span-2 row-start-4 row-span-2 bg-black" />
-                            {isActive ? (
-                              <>
-                                <div className="col-start-6 col-span-7 row-start-4 h-[1px] bg-cyan-400/50 animate-scan-y" />
-                                <div className="col-start-7 row-start-5 bg-cyan-400 animate-pulse" />
-                                <div className="col-start-11 row-start-5 bg-cyan-400 animate-pulse" />
-                              </>
-                            ) : (
-                              <div className="col-start-6 col-span-7 row-start-4 h-[2px] bg-black animate-blink" style={{ animationDelay: `${idx * 1.5}s` }} />
-                            )}
-                            <div className="col-start-4 col-span-10 row-start-7 row-span-5" style={{ backgroundColor: agentColor, opacity: 0.8 }} />
-                            <div className="col-start-7 col-span-4 row-start-8 row-span-3 bg-[#131313]" />
-                            <div className="col-start-2 col-span-2 row-start-8 row-span-4" style={{ backgroundColor: agentColor, opacity: 0.7 }} />
-                            <div className="col-start-13 col-span-2 row-start-8 row-span-4" style={{ backgroundColor: agentColor, opacity: 0.7 }} />
-                            <div className="col-start-2 col-span-2 row-start-12 row-span-2" style={{ backgroundColor: agentColor }} />
-                            <div className="col-start-13 col-span-2 row-start-12 row-span-2" style={{ backgroundColor: agentColor }} />
-                            <div className="col-start-5 col-span-3 row-start-12 row-span-4" style={{ backgroundColor: agentColor, opacity: 0.7 }} />
-                            <div className="col-start-10 col-span-3 row-start-12 row-span-4" style={{ backgroundColor: agentColor, opacity: 0.7 }} />
-                            <div className="col-start-4 col-span-4 row-start-15 row-span-2" style={{ backgroundColor: agentColor }} />
-                            <div className="col-start-9 col-span-4 row-start-15 row-span-2" style={{ backgroundColor: agentColor }} />
-                          </div>
-
-                          {isActive && (
-                            <div className="absolute -bottom-2 left-1/2 -translate-x-1/2">
-                              <div className="flex justify-center gap-1">
-                                <div className="w-1 h-1 bg-white animate-bounce" />
-                                <div className="w-1 h-1 bg-white animate-bounce" style={{ animationDelay: '0.1s' }} />
-                                <div className="w-1 h-1 bg-white animate-bounce" style={{ animationDelay: '0.2s' }} />
-                              </div>
-                            </div>
-                          )}
-                        </motion.div>
-                      </div>
+                        {/* Message */}
+                        <span className={`font-terminal text-[9px] leading-relaxed flex-1 ${
+                          isVuln ? 'text-red-300' :
+                          isError ? 'text-orange-300' :
+                          isSuccess ? 'text-green-300' :
+                          'text-[#a1a1aa]'
+                        }`}>
+                          {item.text.length > 150 ? item.text.slice(0, 147) + '...' : item.text}
+                        </span>
+                      </motion.div>
                     )
                   })
                 })()}
-              </>
+              </div>
             )}
-          </div>}
+          </div>
+          )}
 
           {/* Exploit Log — always visible at bottom */}
           <div className="h-32 shrink-0 border-t border-[#1a1a1a] p-3 overflow-y-auto">
