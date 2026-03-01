@@ -570,8 +570,9 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
                         "source": "script",
                     })
 
-        # Phase 2: Probe common paths
+        # Phase 2: Probe common paths (including REST API patterns for SPAs)
         common_paths = [
+            # General
             "/api", "/api/v1", "/api/v2", "/admin", "/login", "/register",
             "/signup", "/signin", "/auth", "/oauth", "/callback",
             "/docs", "/swagger", "/swagger-ui", "/graphql", "/graphiql",
@@ -581,6 +582,37 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
             "/api/users", "/api/auth", "/api/config", "/api/health",
             "/debug", "/trace", "/metrics", "/prometheus",
             "/_next/data", "/manifest.json", "/asset-manifest.json",
+            # REST API resource enumeration (SPAs hide these behind JS)
+            "/rest/user/login", "/rest/user/register", "/rest/user/whoami",
+            "/rest/user/change-password", "/rest/user/reset-password",
+            "/rest/user/authentication-details",
+            "/rest/products/search", "/rest/products/reviews",
+            "/rest/basket", "/rest/order-history", "/rest/saveLoginIp",
+            "/rest/memories", "/rest/chatbot/status", "/rest/2fa/status",
+            "/api/Users", "/api/Users/1", "/api/Products", "/api/Products/1",
+            "/api/Feedbacks", "/api/Feedbacks/1",
+            "/api/BasketItems", "/api/Cards", "/api/Addresss",
+            "/api/Complaints", "/api/Recycles", "/api/SecurityQuestions",
+            "/api/SecurityAnswers", "/api/Quantitys",
+            "/profile", "/accounting", "/administration",
+            "/api/Challenges", "/api/Deliverys",
+            # Common REST patterns
+            "/api/accounts", "/api/account", "/api/sessions", "/api/tokens",
+            "/api/settings", "/api/preferences", "/api/notifications",
+            "/api/search", "/api/upload", "/api/files", "/api/images",
+            "/api/comments", "/api/reviews", "/api/orders", "/api/payments",
+            "/api/admin", "/api/admin/users", "/api/admin/config",
+            # Common auth endpoints
+            "/auth/login", "/auth/register", "/auth/token", "/auth/refresh",
+            "/user/login", "/user/register", "/users/login", "/users/register",
+            "/account/login", "/account/register",
+            "/v1/auth/login", "/v1/auth/register",
+            "/v1/users", "/v1/products", "/v1/orders",
+            # Sensitive files
+            "/ftp", "/backup", "/dump.sql", "/database.sql",
+            "/config.json", "/config.yml", "/application.yml",
+            "/.git/config", "/.git/HEAD",
+            "/server-status", "/server-info",
         ]
 
         await emit_scan_event(scan_id, "agent_thought", {
@@ -605,6 +637,10 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
             _submit_forms(client, url, scan_id, surface),
             return_exceptions=True,
         )
+
+        # Phase 4: Auto-detect auth endpoints and API routes from discovered paths
+        _detect_auth_flows_from_paths(surface, url)
+        _detect_api_routes_from_endpoints(surface)
 
     await emit_scan_event(scan_id, "agent_thought", {
         "thought": f"HTTP crawl complete: {len(surface.endpoints)} endpoints found"
@@ -755,6 +791,65 @@ async def _submit_forms(client: httpx.AsyncClient, target_url: str, scan_id: str
                             }, time.time() * 1000)
         except Exception:
             continue
+
+
+def _detect_auth_flows_from_paths(surface: AttackSurface, base_url: str):
+    """Detect auth flows from URL patterns when HTML form parsing finds nothing (SPA apps)."""
+    if surface.auth_flows:
+        return  # Already found auth flows from forms
+
+    auth_keywords = ["login", "signin", "sign-in", "authenticate", "auth/token"]
+    register_keywords = ["register", "signup", "sign-up", "create-account"]
+
+    for ep in surface.endpoints:
+        path = ep.get("path", "").lower()
+        status = ep.get("statusCode", 0)
+        # Skip 404s
+        if status == 404:
+            continue
+
+        full_endpoint = ep.get("path", "")
+        if any(kw in path for kw in auth_keywords):
+            surface.auth_flows.append({
+                "type": "login",
+                "endpoint": full_endpoint,
+                "fields": ["email", "password"],
+                "source": "path_detection",
+            })
+        elif any(kw in path for kw in register_keywords):
+            surface.auth_flows.append({
+                "type": "register",
+                "endpoint": full_endpoint,
+                "fields": ["email", "password", "passwordRepeat"],
+                "source": "path_detection",
+            })
+
+
+def _detect_api_routes_from_endpoints(surface: AttackSurface):
+    """Promote discovered endpoints that look like API routes."""
+    existing_api_paths = {r.get("path") for r in surface.api_routes}
+
+    for ep in surface.endpoints:
+        path = ep.get("path", "")
+        ct = ep.get("contentType", "")
+        status = ep.get("statusCode", 0)
+
+        # If it returned JSON, it's an API route
+        if "application/json" in ct and path not in existing_api_paths:
+            surface.api_routes.append({
+                "method": ep.get("method", "GET"),
+                "path": path,
+                "params": ep.get("params", []),
+            })
+            existing_api_paths.add(path)
+        # Paths that look like REST APIs
+        elif re.match(r'^/(api|rest|v\d+)/', path) and path not in existing_api_paths:
+            surface.api_routes.append({
+                "method": ep.get("method", "GET"),
+                "path": path,
+                "params": ep.get("params", []),
+            })
+            existing_api_paths.add(path)
 
 
 async def _probe_path(client, base_url: str, path: str, surface: AttackSurface, scan_id: str):
