@@ -296,21 +296,30 @@ Be thorough. Click everything. Map everything."""
 
                 status = status_data.get("status", "")
 
-                # Stream screenshots (check various possible field names)
-                live_url = (status_data.get("live_url")
-                            or status_data.get("screenshot_url")
-                            or status_data.get("recording_url"))
-                if live_url:
-                    await emit_scan_event(scan_id, "screenshot", {
-                        "url": live_url
-                    }, time.time() * 1000)
-
-                # Stream agent thoughts from steps/logs
+                # Stream per-step screenshots and thoughts (BU v2: steps[].screenshotUrl)
                 steps = status_data.get("steps", []) or status_data.get("logs", [])
                 if len(steps) > last_step_count:
                     for step in steps[last_step_count:]:
-                        thought = (step.get("text") or step.get("action")
-                                   or step.get("message") or step.get("output", ""))
+                        # Screenshot lives on each step in BU v2
+                        screenshot_url = (
+                            step.get("screenshotUrl")
+                            or step.get("screenshot_url")
+                            or step.get("screenshot")
+                        )
+                        if screenshot_url:
+                            await emit_scan_event(scan_id, "screenshot", {
+                                "url": screenshot_url,
+                                "step": last_step_count + 1,
+                            }, time.time() * 1000)
+
+                        # Action caption for the feed label
+                        thought = (
+                            step.get("nextGoal")
+                            or step.get("text")
+                            or step.get("action")
+                            or step.get("message")
+                            or step.get("output", "")
+                        )
                         if thought:
                             await emit_scan_event(scan_id, "agent_thought", {
                                 "thought": f"[Browser] {str(thought)[:200]}"

@@ -23,14 +23,16 @@ from sandbox import daytona_manager
 from memory import scan_memory
 from alerts import send_critical_alert, send_report
 from bedrock_client import call_haiku, call_sonnet
+from sandbox_exploit import run_sandbox_exploit
 
 SEVERITY_WEIGHTS = {"critical": 20, "high": 10, "medium": 5, "low": 2}
 
 
 class ScanState:
     """Mutable state shared across parallel analyzers for real-time updates."""
-    def __init__(self, scan_id: str):
+    def __init__(self, scan_id: str, target_url: str):
         self.scan_id = scan_id
+        self.target_url = target_url
         self.confirmed_vulns: list = []
         self.risk_score: int = 0
         self.raw_evidence: list = []  # Raw HTTP evidence for report generation
@@ -47,6 +49,10 @@ class ScanState:
             await emit_scan_event(self.scan_id, "risk_score_update", {
                 "score": self.risk_score
             }, time.time() * 1000)
+
+            # Replay confirmed exploit against real target
+            if vuln.get("category") in ("Injection", "XSS", "Auth", "SSRF", "IDOR"):
+                asyncio.create_task(run_sandbox_exploit(self.scan_id, vuln, self.target_url))
 
             # Send AgentMail alert for critical/high
             if severity in ("critical", "high") and email:
@@ -123,6 +129,7 @@ Be conservative — only report real findings with clear evidence. Do not guess.
                 continue
             await state.add_vuln({
                 "vulnType": v.get("vulnType", category),
+                "category": category,
                 "severity": v.get("severity", "medium"),
                 "endpoint": v.get("endpoint", ""),
                 "method": v.get("method", "GET"),
@@ -143,7 +150,7 @@ Be conservative — only report real findings with clear evidence. Do not guess.
 async def run_scan(scan_id: str, target_url: str, email: str):
     """Execute the full Phantom scan pipeline."""
     start_time = time.time()
-    state = ScanState(scan_id)
+    state = ScanState(scan_id, target_url)
 
     try:
         await create_scan_record(scan_id, target_url)

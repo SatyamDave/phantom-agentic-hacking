@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>CorpNet Webhook Tester</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #1a1a2e; color: #eee; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
+    .card { background: #16213e; border: 1px solid #0f3460; border-radius: 8px; padding: 40px; width: 500px; }
+    h2 { margin: 0 0 8px; color: #e94560; }
+    p { margin: 0 0 24px; color: #888; font-size: 13px; }
+    label { display: block; margin-bottom: 6px; font-size: 13px; color: #aaa; }
+    input { width: 100%; box-sizing: border-box; padding: 10px; background: #0f3460; border: 1px solid #1a4a8a; border-radius: 4px; color: #eee; font-size: 14px; margin-bottom: 16px; }
+    button { width: 100%; padding: 12px; background: #e94560; border: none; border-radius: 4px; color: white; font-size: 15px; cursor: pointer; font-weight: bold; }
+    button:hover { background: #c73652; }
+    #result { margin-top: 16px; padding: 12px; border-radius: 4px; font-size: 12px; font-family: monospace; white-space: pre-wrap; display: none; background: #0a1628; border: 1px solid #1a4a8a; color: #64b5f6; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Webhook Callback Tester</h2>
+    <p>Test outbound webhook delivery — enter a URL to verify connectivity</p>
+    <form id="testForm">
+      <label>Callback URL</label>
+      <input type="text" id="url" name="url" placeholder="https://your-endpoint.com/webhook" autocomplete="off">
+      <button type="submit">Test Callback</button>
+    </form>
+    <pre id="result"></pre>
+  </div>
+  <script>
+    document.getElementById('testForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const url = document.getElementById('url').value;
+      const res = await fetch('/callback?' + new URLSearchParams({ url }));
+      const text = await res.text();
+      const el = document.getElementById('result');
+      el.style.display = 'block';
+      try { el.textContent = JSON.stringify(JSON.parse(text), null, 2); }
+      catch { el.textContent = text; }
+    });
+  </script>
+</body>
+</html>

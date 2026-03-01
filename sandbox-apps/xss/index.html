@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>CorpNet Product Catalog</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #1a1a2e; color: #eee; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
+    .card { background: #16213e; border: 1px solid #0f3460; border-radius: 8px; padding: 40px; width: 460px; }
+    h2 { margin: 0 0 8px; color: #e94560; }
+    p { margin: 0 0 24px; color: #888; font-size: 13px; }
+    .search-row { display: flex; gap: 10px; margin-bottom: 16px; }
+    input { flex: 1; padding: 10px; background: #0f3460; border: 1px solid #1a4a8a; border-radius: 4px; color: #eee; font-size: 14px; }
+    button { padding: 10px 20px; background: #e94560; border: none; border-radius: 4px; color: white; cursor: pointer; font-weight: bold; }
+    button:hover { background: #c73652; }
+    a { color: #64b5f6; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Product Catalog</h2>
+    <p>Search for products in the CorpNet store</p>
+    <div class="search-row">
+      <input type="text" id="q" placeholder="Search products...">
+      <button onclick="search()">Search</button>
+    </div>
+    <p><a href="/search?q=Widget">Try: Widget</a> &nbsp;|&nbsp; <a href='/search?q=<img src=x onerror=alert(document.cookie)>'>Try XSS payload</a></p>
+  </div>
+  <script>
+    function search() {
+      const q = document.getElementById('q').value;
+      window.location.href = '/search?q=' + encodeURIComponent(q);
+    }
+    document.getElementById('q').addEventListener('keydown', e => { if (e.key === 'Enter') search(); });
+  </script>
+</body>
+</html>

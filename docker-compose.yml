@@ -5,16 +5,62 @@ services:
     ports:
       - "3000:3000"
 
+  # Sandbox apps — intentionally vulnerable for live exploit demos
+  sqli-sandbox:
+    build: ./sandbox-apps/sqli
+    ports:
+      - "4001:4001"
+
+  ssrf-sandbox:
+    build: ./sandbox-apps/ssrf
+    ports:
+      - "4002:4002"
+
+  ssrf-internal:
+    build: ./sandbox-apps/ssrf-internal
+    # No host port binding — only reachable inside Docker network (that's the point)
+
+  xss-sandbox:
+    build: ./sandbox-apps/xss
+    ports:
+      - "4003:4003"
+
+  auth-sandbox:
+    build: ./sandbox-apps/auth
+    ports:
+      - "4004:4004"
+
+  idor-sandbox:
+    build: ./sandbox-apps/idor
+    ports:
+      - "4005:4005"
+
   phantom-backend:
     build: ./backend
     ports:
       - "8000:8000"
     env_file: .env
+    environment:
+      - SANDBOX_HOST_SQLI=sqli-sandbox
+      - SANDBOX_HOST_SSRF=ssrf-sandbox
+      - SANDBOX_HOST_XSS=xss-sandbox
+      - SANDBOX_HOST_AUTH=auth-sandbox
+      - SANDBOX_HOST_IDOR=idor-sandbox
+      - SSRF_INTERNAL_HOST=ssrf-internal
     depends_on:
       - juice-shop
+      - sqli-sandbox
+      - ssrf-sandbox
+      - xss-sandbox
+      - auth-sandbox
+      - idor-sandbox
 
   phantom-frontend:
     build: ./frontend
     ports:
       - "5173:5173"
     env_file: .env
+    environment:
+      - BACKEND_HOST=phantom-backend
+    depends_on:
+      - phantom-backend

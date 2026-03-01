@@ -2,6 +2,8 @@ import { useQuery } from 'convex/react'
 import { api } from '../../convex/_generated/api'
 import { useState, useEffect, useMemo, useRef } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
+import ExploitTerminal from './ExploitTerminal'
+import BrowserFeed from './BrowserFeed'
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api'
 
@@ -16,6 +18,8 @@ interface Props {
   targetUrl: string
   isReplay?: boolean
   onBack: () => void
+  onBreachDemo: () => void
+  onPoCDemo: () => void
 }
 
 const AGENT_NAME_TO_ID: Record<string, string> = {
@@ -46,12 +50,13 @@ function getAgentColor(name: string): string {
   return colors[agentId] || '#a1a1aa'
 }
 
-export default function MissionControl({ scanId, targetUrl, isReplay, onBack }: Props) {
+export default function MissionControl({ scanId, targetUrl, isReplay, onBack, onBreachDemo, onPoCDemo }: Props) {
   const rawEvents = useQuery(api.queries.getScanEvents, { scanId })
   const events: ScanEvent[] = (rawEvents ?? []) as ScanEvent[]
   const scan = useQuery(api.queries.getScan, { scanId }) as { riskScore?: number; status?: string } | null
 
   const feedRef = useRef<HTMLDivElement>(null)
+  const [centerView, setCenterView] = useState<'arena' | 'feed'>('arena')
 
   // Derive data from events
   const agentMessages = useMemo(() => {
@@ -83,6 +88,9 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack }: 
       .filter((e: ScanEvent) => e.type === 'exploit_attempt')
       .map((e: ScanEvent) => e.payload)
   }, [events])
+
+  const sandboxBreaches = useMemo(() =>
+    vulns.filter(v => v.sandboxDemo === true), [vulns])
 
   const thoughts = useMemo(() => {
     return events
@@ -154,6 +162,14 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack }: 
     }
   }, [agentMessages.length])
 
+  const hasScreenshots = useMemo(() =>
+    events.some(e => e.type === 'screenshot' && e.payload?.url), [events])
+
+  // Auto-switch to browser feed when first screenshot arrives
+  useEffect(() => {
+    if (hasScreenshots && centerView === 'arena') setCenterView('feed')
+  }, [hasScreenshots])
+
   // Severity summary
   const severityCounts = useMemo(() => {
     const counts = { critical: 0, high: 0, medium: 0, low: 0 }
@@ -206,12 +222,20 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack }: 
           </div>
 
           {isComplete && (
-            <button
-              onClick={() => window.open(`${API_BASE}/reports/${scanId}/download`)}
-              className="font-terminal text-[10px] px-2.5 py-1 border border-[#1a1a1a] text-[#a1a1aa] hover:border-[#2a2a2a] hover:text-white rounded cursor-pointer transition-colors"
-            >
-              DOWNLOAD REPORT
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={onPoCDemo}
+                className="font-terminal text-[10px] px-2.5 py-1 border border-cyan-500/30 text-cyan-400 hover:bg-cyan-500/10 rounded cursor-pointer transition-colors"
+              >
+                POC REPLAY →
+              </button>
+              <button
+                onClick={() => window.open(`${API_BASE}/reports/${scanId}/download`)}
+                className="font-terminal text-[10px] px-2.5 py-1 border border-[#1a1a1a] text-[#a1a1aa] hover:border-[#2a2a2a] hover:text-white rounded cursor-pointer transition-colors"
+              >
+                DOWNLOAD REPORT
+              </button>
+            </div>
           )}
         </div>
       </div>
@@ -327,37 +351,83 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack }: 
             )}
           </div>
 
-          {/* Sandbox Placeholder */}
+          {/* Sandbox Breach Status */}
           <div className="border-t border-[#1a1a1a] px-3 py-3 shrink-0">
             <div className="font-terminal text-[10px] text-[#a1a1aa] mb-1.5 tracking-widest">SANDBOX</div>
-            <div className="border border-dashed border-[#1a1a1a] rounded p-2 text-center">
-              <div className="font-terminal text-[9px] text-[#71717a]">LIVE EXPLOIT</div>
-              <div className="font-terminal text-[9px] text-[#52525b]">coming soon</div>
-            </div>
+            {sandboxBreaches.length === 0 ? (
+              <div className="font-terminal text-[9px] text-[#52525b]">awaiting breach...</div>
+            ) : (
+              <div className={isComplete ? 'cursor-pointer' : ''} onClick={() => isComplete && onBreachDemo()}>
+                {sandboxBreaches.map((b, i) => (
+                  <div key={i} className="flex items-center gap-1.5 mb-1">
+                    <div className="w-1 h-1 rounded-full bg-red-500 animate-pulse shrink-0" />
+                    <span className="font-terminal text-[9px] text-red-400 truncate">
+                      {(b.vulnType ?? 'BREACH').replace(' \u2014 Impact Demonstrated', '')}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
         {/* Center Panel - 8-bit Agent Arena */}
         <div className="flex-1 flex flex-col border-r border-[#1a1a1a] bg-[#0a0a0a] overflow-hidden">
-          {/* Game Header */}
+          {/* Center Panel Header */}
           <div className="h-8 shrink-0 bg-[#000000] border-b border-[#1a1a1a] flex items-center px-3 justify-between">
-            <div className="flex items-center gap-2">
-              <div className="w-2 h-2" style={{
-                backgroundColor: '#22c55e',
-                boxShadow: '0 0 4px #22c55e',
-                imageRendering: 'pixelated'
-              }} />
-              <span className="font-terminal text-[9px] text-[#22c55e] tracking-wider">AGENT ARENA</span>
+            {/* Tab toggles */}
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => setCenterView('arena')}
+                className={`font-terminal text-[9px] px-2 py-0.5 rounded transition-colors cursor-pointer ${
+                  centerView === 'arena'
+                    ? 'text-[#22c55e] bg-green-500/10 border border-green-500/20'
+                    : 'text-[#3f3f46] hover:text-[#71717a]'
+                }`}
+              >
+                AGENT ARENA
+              </button>
+              <button
+                onClick={() => setCenterView('feed')}
+                className={`font-terminal text-[9px] px-2 py-0.5 rounded transition-colors cursor-pointer flex items-center gap-1 ${
+                  centerView === 'feed'
+                    ? 'text-cyan-400 bg-cyan-500/10 border border-cyan-500/20'
+                    : 'text-[#3f3f46] hover:text-[#71717a]'
+                }`}
+              >
+                {hasScreenshots && <div className="w-1 h-1 rounded-full bg-cyan-400 animate-pulse" />}
+                BROWSER FEED
+              </button>
             </div>
-            {isRunning && (
-              <div className="flex items-center gap-1">
-                <div className="w-1 h-1 bg-red-500 animate-pulse" />
-                <span className="font-terminal text-[8px] text-red-400">LIVE</span>
-              </div>
-            )}
+
+            {/* Right side indicators */}
+            <div className="flex items-center gap-2">
+              {isRunning && (
+                <div className="flex items-center gap-1">
+                  <div className="w-1 h-1 bg-red-500 animate-pulse" />
+                  <span className="font-terminal text-[8px] text-red-400">LIVE</span>
+                </div>
+              )}
+              {isComplete && sandboxBreaches.length > 0 && (
+                <button
+                  onClick={onBreachDemo}
+                  className="font-terminal text-[8px] px-2 py-0.5 rounded border transition-colors cursor-pointer border-red-500/30 text-red-400 hover:bg-red-500/10"
+                >
+                  BREACH DEMO ({sandboxBreaches.length}) →
+                </button>
+              )}
+            </div>
           </div>
 
+          <>
+
+          {/* Browser Feed — shown when screenshots are available and tab is active */}
+          {centerView === 'feed' && (
+            <BrowserFeed events={events} isRunning={isRunning} />
+          )}
+
           {/* 8-bit Arena World */}
+          {centerView === 'arena' &&
           <div className="flex-1 relative overflow-hidden" style={{ imageRendering: 'pixelated' }}>
             {/* Pixel grid background */}
             <div className="absolute inset-0" style={{
@@ -625,7 +695,7 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack }: 
                 })()}
               </>
             )}
-          </div>
+          </div>}
 
           {/* Exploit Log */}
           <div className="h-36 shrink-0 border-t border-[#1a1a1a] p-3 overflow-y-auto">
@@ -651,6 +721,7 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack }: 
               })
             )}
           </div>
+          </>
         </div>
 
         {/* Right Panel - Findings */}
@@ -710,17 +781,17 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack }: 
             )}
           </div>
 
-          {/* Live Exploitation Placeholder */}
-          <div className="border-t border-[#1a1a1a] px-3 py-3 shrink-0">
-            <div className="font-terminal text-[10px] text-[#a1a1aa] mb-2 tracking-widest">
-              LIVE EXPLOITATION
+          {/* Live Exploitation — Sandbox Terminal */}
+          <div className="border-t border-[#1a1a1a] shrink-0 h-48 flex flex-col">
+            <div className="px-3 py-2 flex items-center gap-2 shrink-0">
+              <div className={`w-1.5 h-1.5 rounded-full ${exploits.length > 0 ? 'bg-red-500 animate-pulse' : 'bg-[#27272a]'}`} />
+              <span className="font-terminal text-[10px] text-[#a1a1aa] tracking-widest">LIVE EXPLOITATION</span>
+              {exploits.length > 0 && (
+                <span className="ml-auto font-terminal text-[9px] text-red-400">{exploits.length} attempts</span>
+              )}
             </div>
-            <div className="border border-dashed border-[#1a1a1a] rounded p-3">
-              <div className="font-terminal text-[9px] text-[#71717a] leading-relaxed">
-                When a vulnerability is confirmed, an AI agent will<br />
-                exploit it live in an isolated sandbox environment.
-              </div>
-              <div className="font-terminal text-[9px] text-[#52525b] mt-2">— coming next —</div>
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <ExploitTerminal attempts={exploits} vulns={vulns} />
             </div>
           </div>
         </div>

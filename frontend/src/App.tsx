@@ -3,12 +3,14 @@ import { useQuery } from 'convex/react'
 import { api } from '../convex/_generated/api'
 import MissionControl from './components/MissionControl'
 import SessionView from './components/SessionView'
+import BreachPage from './components/BreachPage'
+import PoCPage from './components/PoCPage'
 import { Shield, Search, Terminal, Zap, AlertTriangle, Lock, Github, Radio } from 'lucide-react'
 import { motion } from 'framer-motion'
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api'
 
-type Mode = 'home' | 'scan' | 'research'
+type Mode = 'home' | 'scan' | 'research' | 'breach' | 'poc'
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { error: string | null }> {
   state = { error: null as string | null }
@@ -53,6 +55,9 @@ function AppInner() {
     } else if (urlScan) {
       setScanId(urlScan)
       setMode('scan')
+      // Restore targetUrl from sessionStorage if page was refreshed
+      const saved = sessionStorage.getItem(`scan_url_${urlScan}`)
+      if (saved) setTargetUrl(saved)
     }
   }, [])
 
@@ -78,6 +83,7 @@ function AppInner() {
       })
       const data = await res.json()
       setScanId(data.scanId)
+      sessionStorage.setItem(`scan_url_${data.scanId}`, targetUrl)
       setMode('scan')
     } catch (err) {
       console.error('Failed to start scan:', err)
@@ -101,18 +107,39 @@ function AppInner() {
     }
   }
 
+  // Breach demo mode
+  if (mode === 'breach' && scanId) {
+    return (
+      <BreachPage
+        scanId={scanId}
+        targetUrl={targetUrl || 'Target'}
+        onBack={() => setMode('scan')}
+      />
+    )
+  }
+
+  // PoC replay mode
+  if (mode === 'poc' && scanId) {
+    return (
+      <PoCPage
+        scanId={scanId}
+        targetUrl={targetUrl || 'Target'}
+        onBack={() => setMode('scan')}
+      />
+    )
+  }
+
   // Scan mode
   if (mode === 'scan' && scanId) {
     return (
-      <div>
-        <button
-          onClick={() => { setMode('home'); setScanId(null) }}
-          className="fixed top-4 left-4 z-50 text-parallel-muted hover:text-parallel-text text-sm font-sans bg-parallel-surface/80 backdrop-blur px-3 py-1.5 rounded-lg border border-parallel-border transition-colors"
-        >
-          &larr; Back
-        </button>
-        <MissionControl scanId={scanId} targetUrl={targetUrl || 'Target'} isReplay={false} />
-      </div>
+      <MissionControl
+        scanId={scanId}
+        targetUrl={targetUrl || 'Target'}
+        isReplay={false}
+        onBack={() => { setMode('home'); setScanId(null) }}
+        onBreachDemo={() => setMode('breach')}
+        onPoCDemo={() => setMode('poc')}
+      />
     )
   }
 

@@ -21,27 +21,20 @@ def _get_client():
 
 
 def call_haiku(prompt: str, system: str = "") -> str:
-    """Call Claude Haiku via Bedrock for fast, cheap tasks."""
+    """Call Claude Haiku via Bedrock Converse API for fast, cheap tasks."""
     client = _get_client()
 
-    messages = [{"role": "user", "content": prompt}]
-    body = {
-        "anthropic_version": "bedrock-2023-10-16",
-        "max_tokens": 4096,
+    messages = [{"role": "user", "content": [{"text": prompt}]}]
+    kwargs = {
+        "modelId": "anthropic.claude-3-5-haiku-20241022-v1:0",
         "messages": messages,
+        "inferenceConfig": {"maxTokens": 4096},
     }
     if system:
-        body["system"] = system
+        kwargs["system"] = [{"text": system}]
 
-    response = client.invoke_model(
-        modelId="anthropic.claude-3-5-haiku-20241022-v1:0",
-        contentType="application/json",
-        accept="application/json",
-        body=json.dumps(body),
-    )
-
-    result = json.loads(response["body"].read())
-    return result["content"][0]["text"]
+    response = client.converse(**kwargs)
+    return response["output"]["message"]["content"][0]["text"]
 
 
 def call_sonnet(prompt: str, system: str = "") -> str:
