@@ -611,8 +611,9 @@ async def _probe_path(client, base_url: str, path: str, surface: AttackSurface, 
     full_url = urljoin(base_url, path)
     try:
         resp = await client.get(full_url, timeout=8)
-        # Consider anything that's not a 404/405/502/503 as existing
-        if resp.status_code not in (404, 405, 502, 503):
+        # Only consider successful or auth-protected responses as existing
+        # 403 on probe paths usually means WAF/CDN blocking, not a real endpoint
+        if resp.status_code in (200, 201, 301, 302, 303, 307, 308, 401):
             ep = {
                 "path": path,
                 "method": "GET",

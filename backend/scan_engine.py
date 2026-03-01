@@ -24,6 +24,7 @@ from memory import scan_memory
 from alerts import send_critical_alert, send_report
 from bedrock_client import call_haiku, call_sonnet
 from sandbox_exploit import run_sandbox_exploit
+from proof_agent import ProofAgent
 
 SEVERITY_WEIGHTS = {"critical": 20, "high": 10, "medium": 5, "low": 2}
 
@@ -265,6 +266,21 @@ async def run_scan(scan_id: str, target_url: str, email: str):
         # Also check security headers (deep analysis)
         await _check_security_headers_deep(attack_surface, state, scan_id, target_url, email)
 
+        # Phase 3.5: Visual Proof Generation
+        if state.confirmed_vulns:
+            await emit_scan_event(scan_id, "agent_thought", {
+                "thought": f"Generating visual exploit proofs for {len(state.confirmed_vulns)} vulnerabilities..."
+            }, time.time() * 1000)
+            try:
+                proof_agent = ProofAgent(scan_id, target_url)
+                enriched_vulns = await proof_agent.generate_proofs(
+                    [dict(v) for v in state.confirmed_vulns]
+                )
+                state.confirmed_vulns = enriched_vulns
+            except Exception as e:
+                print(f"[proof-phase-error] {e}")
+                traceback.print_exc()
+
         # Phase 4: Report
         for name in analyzer_names:
             await _emit_agent_message(scan_id, "Report Agent", name,
@@ -461,8 +477,10 @@ async def _analyze_injection(attack_surface: AttackSurface, state: ScanState, sc
                         anomaly = "SQL error in response"
                     elif resp.status_code >= 500:
                         anomaly = f"Server error {resp.status_code}"
-                    await _emit_http_request(scan_id, "POST", action, resp.status_code, t_dur, "Injection", anomaly)
                     tests_run += 1
+                    # Only emit http_request for anomalies or every 8th request
+                    if anomaly or tests_run % 8 == 1:
+                        await _emit_http_request(scan_id, "POST", action, resp.status_code, t_dur, "Injection", anomaly)
                     if tests_run % 5 == 0:
                         await emit_scan_event(scan_id, "analyzer_progress", {
                             "analyzer": "Injection",
@@ -559,7 +577,9 @@ async def _analyze_injection(attack_surface: AttackSurface, state: ScanState, sc
 
                     time_diff = inject_time - baseline_time
                     anomaly = f"Timing anomaly: {time_diff:.1f}s delay" if time_diff > 2.0 else ""
-                    await _emit_http_request(scan_id, "POST", action, inject_resp.status_code, inject_time * 1000, "Injection", anomaly)
+                    # Only emit timing requests with anomalies
+                    if anomaly:
+                        await _emit_http_request(scan_id, "POST", action, inject_resp.status_code, inject_time * 1000, "Injection", anomaly)
                     size_diff_pct = abs(inject_size - baseline_size) / max(baseline_size, 1) * 100
 
                     test_results.append({
@@ -661,9 +681,11 @@ async def _analyze_xss(attack_surface: AttackSurface, state: ScanState, scan_id:
                     ct = resp.headers.get("content-type", "")
 
                     anomaly = "Payload reflected!" if payload in resp.text and "text/html" in ct else ""
-                    await _emit_http_request(scan_id, "GET", path, resp.status_code, t_dur, "XSS", anomaly)
                     xss_tests_run += 1
-                    if xss_tests_run % 5 == 0:
+                    # Only emit http_request for anomalies or every 10th request
+                    if anomaly or xss_tests_run % 10 == 1:
+                        await _emit_http_request(scan_id, "GET", path, resp.status_code, t_dur, "XSS", anomaly)
+                    if xss_tests_run % 8 == 0:
                         await emit_scan_event(scan_id, "analyzer_progress", {
                             "analyzer": "XSS",
                             "testsRun": xss_tests_run,
@@ -813,7 +835,9 @@ async def _analyze_auth(attack_surface: AttackSurface, state: ScanState, scan_id
 
                         has_token = bool(resp_data.get("token") or resp_data.get("access_token"))
                         anomaly = "Auth token returned!" if has_token else ""
-                        await _emit_http_request(scan_id, "POST", endpoint, resp.status_code, t_dur, "Auth", anomaly)
+                        # Only emit for anomalies or first attempt per endpoint
+                        if anomaly or resp.status_code == 200:
+                            await _emit_http_request(scan_id, "POST", endpoint, resp.status_code, t_dur, "Auth", anomaly)
 
                         # Look for success indicators
                         success = False
@@ -891,13 +915,13 @@ async def _analyze_ssrf(attack_surface: AttackSurface, state: ScanState, scan_id
         # Local access
         ("http://127.0.0.1:22", ["ssh-", "openssh"], {}),
         ("file:///etc/passwd", ["root:x:0", "root:*:0"], {}),
-        # IPv6 bypasses
-        ("http://[::1]/", ["html", "head", "body"], {}),
-        ("http://[::ffff:127.0.0.1]/", ["html", "head", "body"], {}),
+        # IPv6 bypasses — need specific indicators, not generic HTML tags
+        ("http://[::1]:80/", ["server at", "apache", "nginx", "iis", "directory listing"], {}),
+        ("http://[::ffff:127.0.0.1]/", ["server at", "apache", "nginx", "iis", "directory listing"], {}),
         # URL parser confusion
-        ("http://0x7f000001/", ["html", "head", "body"], {}),
-        ("http://0177.0.0.1/", ["html", "head", "body"], {}),
-        ("http://2130706433/", ["html", "head", "body"], {}),
+        ("http://0x7f000001/", ["server at", "apache", "nginx", "iis", "directory listing"], {}),
+        ("http://0177.0.0.1/", ["server at", "apache", "nginx", "iis", "directory listing"], {}),
+        ("http://2130706433/", ["server at", "apache", "nginx", "iis", "directory listing"], {}),
         # Redirect-based SSRF
         ("http://httpbin.org/redirect-to?url=http://169.254.169.254/latest/meta-data/",
          ["ami-id", "instance-id", "meta-data"], {}),
@@ -941,6 +965,15 @@ async def _analyze_ssrf(attack_surface: AttackSurface, state: ScanState, scan_id
                         "redirect": resp.headers.get("location", ""),
                         "extra_headers": extra_headers if extra_headers else None,
                     })
+
+                    # Skip error responses — 403/404/405/500 are NOT successful SSRF
+                    if resp.status_code in (403, 404, 405, 500, 502, 503):
+                        continue
+
+                    # Emit only 200/201 SSRF responses — these are the interesting ones
+                    if resp.status_code in (200, 201):
+                        ssrf_anomaly = "SSRF response!" if any(ind in body for ind in indicators) else ""
+                        await _emit_http_request(scan_id, method, path, resp.status_code, 0, "SSRF", ssrf_anomaly)
 
                     if any(ind in body for ind in indicators):
                         ssrf_type = "SSRF"
