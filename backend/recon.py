@@ -1,0 +1,629 @@
+"""Black-box recon agent — Browser Use powered attack surface discovery.
+
+Uses a browser-based crawl agent that discovers endpoints, forms, auth flows,
+and API routes by interacting with the live application. No source code needed.
+"""
+
+import os
+import re
+import json
+import time
+import asyncio
+import httpx
+from urllib.parse import urlparse, urljoin
+from dataclasses import dataclass, field
+from typing import Optional
+
+from dotenv import load_dotenv
+load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))
+
+from convex_client import emit_scan_event
+from memory import TargetContext
+
+BROWSER_USE_API_KEY = os.getenv("BROWSER_USE_API_KEY", "")
+
+
+@dataclass
+class AttackSurface:
+    endpoints: list = field(default_factory=list)
+    forms: list = field(default_factory=list)
+    auth_flows: list = field(default_factory=list)
+    api_routes: list = field(default_factory=list)
+    tech_stack: dict = field(default_factory=dict)
+    cookies: dict = field(default_factory=dict)
+    headers: dict = field(default_factory=dict)
+    subdomains: list = field(default_factory=list)
+    endpoint_headers: dict = field(default_factory=dict)  # {path: {header: value}}
+    _seen_paths: set = field(default_factory=set, repr=False)
+
+    def add_endpoint(self, ep: dict) -> bool:
+        """Add endpoint, return True if new."""
+        key = f"{ep.get('method','GET')}:{ep.get('path','/')}"
+        if key in self._seen_paths:
+            return False
+        self._seen_paths.add(key)
+        self.endpoints.append(ep)
+        return True
+
+
+async def black_box_recon(
+    url: str,
+    scan_id: str,
+    memory_context: Optional[TargetContext] = None,
+) -> AttackSurface:
+    """Run black-box recon. Uses Browser Use Cloud API, falls back to HTTP crawl."""
+    # Ensure URL has protocol
+    if not url.startswith("http://") and not url.startswith("https://"):
+        url = "https://" + url
+
+    await emit_scan_event(scan_id, "agent_thought", {
+        "thought": f"Starting black-box reconnaissance of {url}"
+    }, time.time() * 1000)
+
+    if memory_context and memory_context.confirmed_vulns:
+        await emit_scan_event(scan_id, "agent_thought", {
+            "thought": f"Loading memory: {len(memory_context.confirmed_vulns)} previous vulns, "
+                       f"{len(memory_context.clean_endpoints)} clean endpoints"
+        }, time.time() * 1000)
+
+    # Start HTTP crawl and subdomain enumeration concurrently
+    http_result, subdomain_result = await asyncio.gather(
+        _http_crawl(url, scan_id),
+        _enumerate_subdomains(url, scan_id),
+        return_exceptions=True,
+    )
+
+    # Merge results
+    merged = AttackSurface()
+
+    async def _merge_surface(result):
+        if isinstance(result, Exception):
+            print(f"[recon-error] {result}", flush=True)
+            return
+        if isinstance(result, AttackSurface):
+            for ep in result.endpoints:
+                if merged.add_endpoint(ep):
+                    await emit_scan_event(scan_id, "endpoint_discovered", ep, time.time() * 1000)
+            merged.forms.extend(result.forms)
+            merged.auth_flows.extend(result.auth_flows)
+            merged.api_routes.extend(result.api_routes)
+            if result.tech_stack:
+                merged.tech_stack.update(result.tech_stack)
+            if result.cookies:
+                merged.cookies.update(result.cookies)
+            if result.headers:
+                merged.headers.update(result.headers)
+            if result.subdomains:
+                merged.subdomains.extend(result.subdomains)
+            if result.endpoint_headers:
+                merged.endpoint_headers.update(result.endpoint_headers)
+
+    await _merge_surface(http_result)
+
+    # Merge subdomain results
+    if isinstance(subdomain_result, list):
+        merged.subdomains.extend(subdomain_result)
+    elif isinstance(subdomain_result, AttackSurface):
+        await _merge_surface(subdomain_result)
+
+    # Start Browser Use in background — results will enrich the surface later
+    browser_task = None
+    if BROWSER_USE_API_KEY:
+        browser_task = asyncio.create_task(_browser_use_crawl(url, scan_id, memory_context))
+
+        # Give Browser Use up to 60 seconds to finish, then proceed without it
+        try:
+            bu_result = await asyncio.wait_for(browser_task, timeout=60)
+            await _merge_surface(bu_result)
+        except asyncio.TimeoutError:
+            await emit_scan_event(scan_id, "agent_thought", {
+                "thought": "Browser agent still running — proceeding with HTTP crawl results"
+            }, time.time() * 1000)
+        except Exception as e:
+            pass
+
+    await emit_scan_event(scan_id, "agent_thought", {
+        "thought": f"Recon complete: {len(merged.endpoints)} endpoints, "
+                   f"{len(merged.forms)} forms, {len(merged.api_routes)} API routes, "
+                   f"{len(merged.subdomains)} subdomains"
+    }, time.time() * 1000)
+
+    return merged
+
+
+async def _probe_subdomain(client: httpx.AsyncClient, subdomain: str, base_domain: str, scheme: str) -> dict | None:
+    """Probe a single subdomain with a HEAD request."""
+    url = f"{scheme}://{subdomain}.{base_domain}"
+    try:
+        resp = await client.head(url, timeout=5)
+        headers = dict(resp.headers)
+        return {
+            "subdomain": f"{subdomain}.{base_domain}",
+            "url": url,
+            "alive": True,
+            "statusCode": resp.status_code,
+            "headers": headers,
+        }
+    except Exception:
+        return None
+
+
+async def _enumerate_subdomains(url: str, scan_id: str) -> list:
+    """Enumerate common subdomains via parallel HEAD requests."""
+    parsed = urlparse(url)
+    base_domain = parsed.hostname or ""
+    scheme = parsed.scheme or "https"
+
+    # Skip if already a subdomain or IP
+    if not base_domain or base_domain.count('.') < 1:
+        return []
+    # Don't enumerate subdomains of IPs
+    if re.match(r'^\d+\.\d+\.\d+\.\d+$', base_domain):
+        return []
+
+    prefixes = [
+        "api", "cloud", "docs", "admin", "status", "staging", "dev", "app",
+        "auth", "dashboard", "portal", "mail", "blog", "cdn", "assets",
+        "beta", "test", "sandbox", "internal", "monitor",
+    ]
+
+    await emit_scan_event(scan_id, "agent_thought", {
+        "thought": f"Enumerating {len(prefixes)} common subdomains of {base_domain}..."
+    }, time.time() * 1000)
+
+    alive = []
+    async with httpx.AsyncClient(follow_redirects=True, verify=False,
+                                   headers={"User-Agent": "Mozilla/5.0 Phantom/1.0"}) as client:
+        # Probe in batches of 10
+        for i in range(0, len(prefixes), 10):
+            batch = prefixes[i:i+10]
+            tasks = [_probe_subdomain(client, prefix, base_domain, scheme) for prefix in batch]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for r in results:
+                if isinstance(r, dict) and r is not None:
+                    alive.append(r)
+                    await emit_scan_event(scan_id, "endpoint_discovered", {
+                        "path": r["subdomain"],
+                        "method": "HEAD",
+                        "status": "discovered",
+                        "statusCode": r["statusCode"],
+                        "source": "subdomain",
+                    }, time.time() * 1000)
+
+    if alive:
+        await emit_scan_event(scan_id, "agent_thought", {
+            "thought": f"Found {len(alive)} live subdomains: {', '.join(r['subdomain'] for r in alive[:5])}"
+                       f"{'...' if len(alive) > 5 else ''}"
+        }, time.time() * 1000)
+
+    return alive
+
+
+async def _browser_use_crawl(
+    url: str,
+    scan_id: str,
+    memory_context: Optional[TargetContext] = None,
+) -> AttackSurface:
+    """Crawl target using Browser Use Cloud API."""
+
+    memory_prompt = ""
+    if memory_context:
+        memory_prompt = f"\n\nPrevious scan context:\n{memory_context.to_prompt_context()}\n"
+
+    task_prompt = f"""You are a security reconnaissance agent. Thoroughly explore this web application and map its attack surface.
+
+Target URL: {url}
+{memory_prompt}
+
+Instructions:
+1. Navigate to {url}
+2. Click through EVERY visible link, button, menu item, and navigation element
+3. Look for and interact with ALL forms (login, registration, search, contact, etc.)
+4. Note any API endpoints you discover from network requests (XHR/fetch)
+5. Check for admin panels, hidden routes, API documentation pages
+6. Look at cookies, response headers, and error pages for tech stack clues
+7. Try common paths: /api, /admin, /login, /register, /docs, /swagger, /graphql
+8. For each form found, note the action URL, method, and all input field names/types
+
+Return a JSON object with this exact structure:
+{{
+  "endpoints": [
+    {{"path": "/path", "method": "GET", "params": [], "authRequired": false, "contentType": "text/html", "source": "crawl"}}
+  ],
+  "forms": [
+    {{"action": "/action", "method": "POST", "fields": [{{"name": "field", "type": "text"}}], "pageUrl": "/page"}}
+  ],
+  "authFlows": [
+    {{"type": "login", "endpoint": "/path", "fields": ["email", "password"]}}
+  ],
+  "apiRoutes": [
+    {{"method": "GET", "path": "/api/v1/resource", "params": []}}
+  ],
+  "techStack": {{"server": "nginx", "frontend": "React"}},
+  "cookies": {{"name": "value"}},
+  "headers": {{"X-Header": "value"}}
+}}
+
+Be thorough. Click everything. Map everything."""
+
+    await emit_scan_event(scan_id, "agent_thought", {
+        "thought": "Launching Browser Use cloud agent for deep crawl..."
+    }, time.time() * 1000)
+
+    BU_BASE = "https://api.browser-use.com/api/v2"
+    bu_headers = {
+        "X-Browser-Use-API-Key": BROWSER_USE_API_KEY,
+        "Content-Type": "application/json",
+    }
+
+    async with httpx.AsyncClient(timeout=30) as client:
+        try:
+            resp = await client.post(
+                f"{BU_BASE}/tasks",
+                headers=bu_headers,
+                json={
+                    "task": task_prompt,
+                },
+            )
+            resp.raise_for_status()
+            task_data = resp.json()
+            task_id = task_data.get("id") or task_data.get("task_id")
+
+            if not task_id:
+                print(f"[browser-use] No task ID returned: {task_data}")
+                return AttackSurface()
+
+            await emit_scan_event(scan_id, "agent_thought", {
+                "thought": f"Browser Use task started (ID: {task_id}). Crawling..."
+            }, time.time() * 1000)
+
+            # Poll for completion
+            last_step_count = 0
+            for poll_i in range(180):  # Max 15 minutes
+                await asyncio.sleep(5)
+
+                try:
+                    status_resp = await client.get(
+                        f"{BU_BASE}/tasks/{task_id}",
+                        headers=bu_headers,
+                        timeout=15,
+                    )
+                    status_resp.raise_for_status()
+                    status_data = status_resp.json()
+                except Exception as e:
+                    print(f"[browser-use] Poll error: {e}")
+                    continue
+
+                status = status_data.get("status", "")
+
+                # Stream screenshots (check various possible field names)
+                live_url = (status_data.get("live_url")
+                            or status_data.get("screenshot_url")
+                            or status_data.get("recording_url"))
+                if live_url:
+                    await emit_scan_event(scan_id, "screenshot", {
+                        "url": live_url
+                    }, time.time() * 1000)
+
+                # Stream agent thoughts from steps/logs
+                steps = status_data.get("steps", []) or status_data.get("logs", [])
+                if len(steps) > last_step_count:
+                    for step in steps[last_step_count:]:
+                        thought = (step.get("text") or step.get("action")
+                                   or step.get("message") or step.get("output", ""))
+                        if thought:
+                            await emit_scan_event(scan_id, "agent_thought", {
+                                "thought": f"[Browser] {str(thought)[:200]}"
+                            }, time.time() * 1000)
+                    last_step_count = len(steps)
+
+                if status in ("finished", "completed", "done"):
+                    output = (status_data.get("output", "")
+                              or status_data.get("result", "")
+                              or status_data.get("final_result", ""))
+                    await emit_scan_event(scan_id, "agent_thought", {
+                        "thought": "Browser Use crawl completed. Parsing results..."
+                    }, time.time() * 1000)
+                    return _parse_browser_output(output)
+                elif status in ("failed", "error", "stopped"):
+                    error = status_data.get("error", "unknown error")
+                    print(f"[browser-use] Task failed: {error}")
+                    await emit_scan_event(scan_id, "agent_thought", {
+                        "thought": f"Browser Use task ended ({status}): {str(error)[:100]}"
+                    }, time.time() * 1000)
+                    return AttackSurface()
+
+            print("[browser-use] Task timed out after 15 minutes")
+            return AttackSurface()
+
+        except Exception as e:
+            print(f"[browser-use-error] {e}")
+            await emit_scan_event(scan_id, "agent_thought", {
+                "thought": f"Browser Use error: {e}. Continuing with HTTP crawl."
+            }, time.time() * 1000)
+            return AttackSurface()
+
+
+def _parse_browser_output(output: str) -> AttackSurface:
+    """Parse Browser Use agent output into AttackSurface."""
+    surface = AttackSurface()
+    if not output:
+        return surface
+
+    try:
+        # Extract JSON from possibly wrapped output
+        json_start = output.find("{")
+        json_end = output.rfind("}") + 1
+        if json_start >= 0 and json_end > json_start:
+            data = json.loads(output[json_start:json_end])
+            for ep in data.get("endpoints", []):
+                surface.add_endpoint(ep)
+            surface.forms = data.get("forms", [])
+            surface.auth_flows = data.get("authFlows", [])
+            surface.api_routes = data.get("apiRoutes", [])
+            surface.tech_stack = data.get("techStack", {})
+            surface.cookies = data.get("cookies", {})
+            surface.headers = data.get("headers", {})
+    except (json.JSONDecodeError, KeyError) as e:
+        print(f"[recon-parse-error] Failed to parse Browser Use output: {e}")
+        print(f"[recon-parse-error] Raw output: {output[:500]}")
+
+    return surface
+
+
+async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
+    """HTTP-based crawl — direct requests to discover endpoints."""
+    surface = AttackSurface()
+    visited = set()
+    to_visit = [url]
+    base = urlparse(url)
+
+    await emit_scan_event(scan_id, "agent_thought", {
+        "thought": "Starting HTTP-based crawl..."
+    }, time.time() * 1000)
+
+    async with httpx.AsyncClient(
+        follow_redirects=True,
+        timeout=15,
+        headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Phantom/1.0"}
+    ) as client:
+
+        # Phase 1: Crawl from root
+        while to_visit and len(visited) < 100:
+            current_url = to_visit.pop(0)
+            if current_url in visited:
+                continue
+            visited.add(current_url)
+
+            try:
+                resp = await client.get(current_url)
+            except Exception as e:
+                print(f"[http-crawl] Error fetching {current_url}: {e}", flush=True)
+                continue
+
+            body = resp.text
+            parsed = urlparse(current_url)
+            path = parsed.path or "/"
+
+            ep = {
+                "path": path,
+                "method": "GET",
+                "params": [],
+                "authRequired": resp.status_code in (401, 403),
+                "contentType": resp.headers.get("content-type", ""),
+                "statusCode": resp.status_code,
+                "source": "crawl",
+            }
+            if surface.add_endpoint(ep):
+                await emit_scan_event(scan_id, "endpoint_discovered", {
+                    "path": path,
+                    "method": "GET",
+                    "status": "discovered",
+                    "statusCode": resp.status_code,
+                }, time.time() * 1000)
+
+            # Collect security headers from first response
+            if not surface.headers:
+                for h in ["server", "x-powered-by", "x-frame-options",
+                           "content-security-policy", "strict-transport-security",
+                           "x-content-type-options", "referrer-policy",
+                           "permissions-policy", "access-control-allow-origin"]:
+                    val = resp.headers.get(h)
+                    if val:
+                        surface.headers[h] = val
+
+            # Collect per-endpoint security headers
+            sec_headers = {}
+            for h in ["strict-transport-security", "x-content-type-options",
+                       "x-frame-options", "content-security-policy",
+                       "referrer-policy", "permissions-policy"]:
+                val = resp.headers.get(h)
+                if val:
+                    sec_headers[h] = val
+            surface.endpoint_headers[path] = sec_headers
+
+            # Detect tech stack
+            if not surface.tech_stack:
+                server = resp.headers.get("server", "")
+                powered_by = resp.headers.get("x-powered-by", "")
+                if server:
+                    surface.tech_stack["server"] = server
+                if powered_by:
+                    surface.tech_stack["framework"] = powered_by
+
+                body_lower = body.lower()
+                if "__next" in body or "_next/static" in body:
+                    surface.tech_stack["frontend"] = "Next.js"
+                elif "ng-app" in body or "angular" in body_lower:
+                    surface.tech_stack["frontend"] = "Angular"
+                elif "_app" in body and "react" in body_lower:
+                    surface.tech_stack["frontend"] = "React"
+                elif "vue" in body_lower or "__vue" in body:
+                    surface.tech_stack["frontend"] = "Vue.js"
+                elif "svelte" in body_lower:
+                    surface.tech_stack["frontend"] = "Svelte"
+
+                # Check for meta tags
+                generator = re.search(r'<meta[^>]*name=["\']generator["\'][^>]*content=["\']([^"\']+)', body, re.I)
+                if generator:
+                    surface.tech_stack["generator"] = generator.group(1)
+
+            # Collect cookies
+            for cookie_header in resp.headers.get_list("set-cookie"):
+                name = cookie_header.split("=")[0].strip()
+                surface.cookies[name] = cookie_header
+
+            # Extract links (skip static assets)
+            skip_ext = {'.js', '.css', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico',
+                        '.woff', '.woff2', '.ttf', '.eot', '.map', '.webp', '.avif'}
+            links = re.findall(r'href=["\']([^"\'#]+)["\']', body)
+            for link in links:
+                if link.startswith("javascript:") or link.startswith("mailto:") or link.startswith("tel:"):
+                    continue
+                link_lower = link.split('?')[0].lower()
+                if any(link_lower.endswith(ext) for ext in skip_ext):
+                    continue
+                if '/assets/' in link or '/_next/static/' in link:
+                    continue
+                if '${' in link or '{{' in link:
+                    continue
+                full_url = urljoin(current_url, link)
+                link_parsed = urlparse(full_url)
+                if link_parsed.hostname == base.hostname and full_url not in visited:
+                    to_visit.append(full_url)
+
+            # Extract forms (more robust regex)
+            form_blocks = re.finditer(r'<form([^>]*)>(.*?)</form>', body, re.DOTALL | re.I)
+            for form_match in form_blocks:
+                attrs = form_match.group(1)
+                form_body = form_match.group(2)
+
+                action_m = re.search(r'action=["\']([^"\']*)["\']', attrs, re.I)
+                method_m = re.search(r'method=["\']([^"\']*)["\']', attrs, re.I)
+                action = action_m.group(1) if action_m else path
+                method = (method_m.group(1) if method_m else "GET").upper()
+
+                fields = []
+                for input_match in re.finditer(r'<(?:input|textarea|select)([^>]*)>', form_body, re.I):
+                    input_attrs = input_match.group(1)
+                    name_m = re.search(r'name=["\']([^"\']+)["\']', input_attrs, re.I)
+                    type_m = re.search(r'type=["\']([^"\']+)["\']', input_attrs, re.I)
+                    if name_m:
+                        fields.append({"name": name_m.group(1), "type": type_m.group(1) if type_m else "text"})
+
+                if fields:
+                    form = {
+                        "action": urljoin(current_url, action),
+                        "method": method,
+                        "fields": fields,
+                        "pageUrl": path,
+                    }
+                    surface.forms.append(form)
+
+                    # Record as POST endpoint too
+                    if method == "POST":
+                        surface.add_endpoint({
+                            "path": urlparse(urljoin(current_url, action)).path,
+                            "method": "POST",
+                            "params": [f["name"] for f in fields],
+                            "source": "form",
+                        })
+
+                    # Detect auth flows
+                    field_names = [f["name"].lower() for f in fields]
+                    if "password" in field_names or "passwd" in field_names:
+                        flow_type = "login"
+                        if any(n in field_names for n in ["passwordrepeat", "password_repeat",
+                                                           "confirm_password", "password2", "confirm"]):
+                            flow_type = "register"
+                        surface.auth_flows.append({
+                            "type": flow_type,
+                            "endpoint": urljoin(current_url, action),
+                            "fields": field_names,
+                        })
+
+            # Extract API routes from inline scripts and link tags
+            api_patterns = re.findall(r'["\'](/api[^"\']*)["\']', body)
+            api_patterns += re.findall(r'["\'](/v\d+/[^"\']*)["\']', body)
+            api_patterns += re.findall(r'["\'](/rest/[^"\']*)["\']', body)
+            api_patterns += re.findall(r'["\'](/graphql[^"\']*)["\']', body)
+            for api_path in set(api_patterns):
+                if api_path not in [r.get("path") for r in surface.api_routes]:
+                    surface.api_routes.append({
+                        "method": "GET",
+                        "path": api_path,
+                        "params": [],
+                    })
+                    # Also add as endpoint
+                    surface.add_endpoint({
+                        "path": api_path,
+                        "method": "GET",
+                        "source": "script",
+                    })
+
+        # Phase 2: Probe common paths
+        common_paths = [
+            "/api", "/api/v1", "/api/v2", "/admin", "/login", "/register",
+            "/signup", "/signin", "/auth", "/oauth", "/callback",
+            "/docs", "/swagger", "/swagger-ui", "/graphql", "/graphiql",
+            "/health", "/healthz", "/status", "/version", "/info",
+            "/robots.txt", "/sitemap.xml", "/security.txt", "/.well-known/security.txt",
+            "/.env", "/wp-admin", "/wp-login.php", "/phpmyadmin",
+            "/api/users", "/api/auth", "/api/config", "/api/health",
+            "/debug", "/trace", "/metrics", "/prometheus",
+            "/_next/data", "/manifest.json", "/asset-manifest.json",
+        ]
+
+        await emit_scan_event(scan_id, "agent_thought", {
+            "thought": f"Probing {len(common_paths)} common paths..."
+        }, time.time() * 1000)
+
+        # Probe in parallel batches of 10
+        for i in range(0, len(common_paths), 10):
+            batch = common_paths[i:i+10]
+            probe_tasks = []
+            for path in batch:
+                test_url = urljoin(url, path)
+                if test_url in visited:
+                    continue
+                probe_tasks.append(_probe_path(client, url, path, surface, scan_id))
+            if probe_tasks:
+                await asyncio.gather(*probe_tasks, return_exceptions=True)
+
+    await emit_scan_event(scan_id, "agent_thought", {
+        "thought": f"HTTP crawl complete: {len(surface.endpoints)} endpoints found"
+    }, time.time() * 1000)
+
+    return surface
+
+
+async def _probe_path(client, base_url: str, path: str, surface: AttackSurface, scan_id: str):
+    """Probe a single path and add to surface if it exists."""
+    full_url = urljoin(base_url, path)
+    try:
+        resp = await client.get(full_url, timeout=8)
+        # Consider anything that's not a 404/405/502/503 as existing
+        if resp.status_code not in (404, 405, 502, 503):
+            ep = {
+                "path": path,
+                "method": "GET",
+                "params": [],
+                "authRequired": resp.status_code in (401, 403),
+                "contentType": resp.headers.get("content-type", ""),
+                "statusCode": resp.status_code,
+                "source": "probe",
+            }
+            if surface.add_endpoint(ep):
+                await emit_scan_event(scan_id, "endpoint_discovered", {
+                    "path": path,
+                    "method": "GET",
+                    "status": "discovered",
+                    "statusCode": resp.status_code,
+                }, time.time() * 1000)
+
+            # If JSON, add as API route
+            ct = resp.headers.get("content-type", "")
+            if "application/json" in ct:
+                surface.api_routes.append({"method": "GET", "path": path, "params": []})
+    except Exception:
+        pass

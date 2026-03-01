@@ -1,0 +1,1156 @@
+"""Scan orchestration engine — runs the full Phantom pipeline.
+
+Orchestrates: recon -> vuln analysis -> exploitation -> reporting
+All events stream to Convex in real-time as they happen.
+"""
+
+import asyncio
+import os
+import re
+import time
+import json
+import traceback
+import httpx
+from datetime import datetime
+from urllib.parse import urlparse
+
+from dotenv import load_dotenv
+load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))
+
+from recon import black_box_recon, AttackSurface
+from convex_client import emit_scan_event, create_scan_record, update_scan_record
+from sandbox import daytona_manager
+from memory import scan_memory
+from alerts import send_critical_alert, send_report
+from bedrock_client import call_haiku, call_sonnet
+
+SEVERITY_WEIGHTS = {"critical": 20, "high": 10, "medium": 5, "low": 2}
+
+
+class ScanState:
+    """Mutable state shared across parallel analyzers for real-time updates."""
+    def __init__(self, scan_id: str):
+        self.scan_id = scan_id
+        self.confirmed_vulns: list = []
+        self.risk_score: int = 0
+        self._lock = asyncio.Lock()
+
+    async def add_vuln(self, vuln: dict, email: str | None = None):
+        """Add a confirmed vuln and emit events immediately."""
+        async with self._lock:
+            self.confirmed_vulns.append(vuln)
+            severity = vuln.get("severity", "medium")
+            self.risk_score = min(100, self.risk_score + SEVERITY_WEIGHTS.get(severity, 2))
+
+            await emit_scan_event(self.scan_id, "vuln_confirmed", vuln, time.time() * 1000)
+            await emit_scan_event(self.scan_id, "risk_score_update", {
+                "score": self.risk_score
+            }, time.time() * 1000)
+
+            # Send AgentMail alert for critical/high
+            if severity in ("critical", "high") and email:
+                try:
+                    await send_critical_alert(vuln, email)
+                except Exception as e:
+                    print(f"[alert-error] {e}")
+
+
+async def _emit_agent_message(scan_id: str, from_agent: str, to_agent: str, message: str, message_type: str):
+    """Emit an inter-agent communication event for the frontend arena."""
+    await emit_scan_event(scan_id, "agent_message", {
+        "from": from_agent,
+        "to": to_agent,
+        "message": message,
+        "messageType": message_type,
+    }, time.time() * 1000)
+
+
+async def _claude_analyze(scan_id: str, category: str, test_results: list, state: ScanState, email: str):
+    """Use Claude to intelligently analyze HTTP test results for vulnerabilities."""
+    if not test_results:
+        return
+
+    results_str = json.dumps(test_results[:30], indent=2, default=str)[:12000]
+
+    system = """You are a security vulnerability analyzer for a black-box penetration test.
+Analyze the HTTP test results below. Look for:
+- SQL error messages, stack traces, or database error leakage
+- Reflected input in HTML that could enable XSS
+- Status code anomalies (200 on auth bypass, 500 on injection)
+- Response size/timing differences that suggest blind injection
+- Sensitive data exposure (emails, tokens, internal paths)
+- Missing security controls (no rate limiting, weak auth)
+- SSRF indicators (internal IP data, cloud metadata)
+- IDOR (accessing other users' data with sequential IDs)
+
+Return ONLY a JSON array of confirmed vulnerabilities. Each object must have:
+- vulnType: string (e.g. "SQL Injection", "Reflected XSS", "IDOR")
+- severity: "critical" | "high" | "medium" | "low"
+- endpoint: string (the path tested)
+- method: "GET" | "POST"
+- payload: string (what was sent)
+- proof: string (why you believe this is a real vulnerability — cite specific response data)
+- cwe: string (e.g. "CWE-89")
+
+If no vulnerabilities are confirmed, return [].
+Be conservative — only report real findings with clear evidence. Do not guess."""
+
+    prompt = f"Analyze these {category} test results from a black-box pentest:\n\n{results_str}"
+
+    try:
+        raw = await asyncio.to_thread(call_haiku, prompt, system)
+        # Extract JSON array from response
+        match = re.search(r'\[.*\]', raw, re.DOTALL)
+        if not match:
+            return
+        vulns = json.loads(match.group())
+        if not isinstance(vulns, list):
+            return
+
+        for v in vulns:
+            if not isinstance(v, dict):
+                continue
+            if not v.get("vulnType") or not v.get("endpoint"):
+                continue
+            await state.add_vuln({
+                "vulnType": v.get("vulnType", category),
+                "severity": v.get("severity", "medium"),
+                "endpoint": v.get("endpoint", ""),
+                "method": v.get("method", "GET"),
+                "payload": v.get("payload", ""),
+                "proof": v.get("proof", "AI-detected vulnerability"),
+                "cwe": v.get("cwe", ""),
+            }, email)
+
+            await _emit_agent_message(scan_id, f"{category} Analyzer", "Report Agent",
+                f"Confirmed {v.get('severity', 'medium').upper()} {v.get('vulnType', category)} at {v.get('endpoint', '?')}",
+                "alert")
+
+    except Exception as e:
+        print(f"[claude-analyze-{category}] Error: {e}")
+        traceback.print_exc()
+
+
+async def run_scan(scan_id: str, target_url: str, email: str):
+    """Execute the full Phantom scan pipeline."""
+    start_time = time.time()
+    state = ScanState(scan_id)
+
+    try:
+        await create_scan_record(scan_id, target_url)
+
+        await emit_scan_event(scan_id, "agent_thought", {
+            "thought": "Initializing Phantom scan environment..."
+        }, time.time() * 1000)
+
+        # Phase 0: Sandbox
+        sandbox = await daytona_manager.create_scan_sandbox(scan_id)
+
+        # Phase 1: Memory
+        memory_context = await scan_memory.load_target_context(target_url)
+        if memory_context.confirmed_vulns:
+            await emit_scan_event(scan_id, "agent_thought", {
+                "thought": f"Loaded {len(memory_context.confirmed_vulns)} findings from previous scans"
+            }, time.time() * 1000)
+
+        # Phase 2: Reconnaissance
+        attack_surface = await black_box_recon(target_url, scan_id, memory_context)
+
+        if not attack_surface.endpoints:
+            await emit_scan_event(scan_id, "agent_thought", {
+                "thought": "No endpoints discovered. Scan cannot continue."
+            }, time.time() * 1000)
+            await update_scan_record(scan_id, status="complete", riskScore=0, vulnCount=0)
+            await emit_scan_event(scan_id, "scan_complete", {
+                "vulnCount": 0, "riskScore": 0,
+                "duration": time.time() - start_time,
+                "endpointsDiscovered": 0,
+            }, time.time() * 1000)
+            return {"scanId": scan_id, "status": "complete", "vulnCount": 0, "riskScore": 0}
+
+        # Phase 3: Parallel vulnerability analysis — each analyzer streams its own events
+        await emit_scan_event(scan_id, "agent_thought", {
+            "thought": f"Launching 6 parallel vulnerability analyzers against {len(attack_surface.endpoints)} endpoints..."
+        }, time.time() * 1000)
+
+        # Recon handoff messages to all analyzers
+        ep_count = len(attack_surface.endpoints)
+        form_count = len(attack_surface.forms)
+        analyzer_names = ["Injection Analyzer", "XSS Analyzer", "Auth Analyzer", "SSRF Analyzer", "IDOR Analyzer", "Architecture Analyzer"]
+        for name in analyzer_names:
+            await _emit_agent_message(scan_id, "Recon", name,
+                f"Found {ep_count} endpoints, {form_count} forms. Starting analysis.",
+                "handoff")
+
+        analyzers = [
+            ("Injection", _analyze_injection),
+            ("XSS", _analyze_xss),
+            ("Auth", _analyze_auth),
+            ("SSRF", _analyze_ssrf),
+            ("IDOR", _analyze_idor),
+            ("Architecture", _analyze_architecture),
+        ]
+
+        tasks = []
+        for name, fn in analyzers:
+            tasks.append(_run_analyzer(name, fn, attack_surface, state, scan_id, target_url, email))
+
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+        # Also check security headers (deep analysis)
+        await _check_security_headers_deep(attack_surface, state, scan_id, target_url, email)
+
+        # Phase 4: Report
+        for name in analyzer_names:
+            await _emit_agent_message(scan_id, "Report Agent", name,
+                "Compiling final report from all findings.", "request")
+        await emit_scan_event(scan_id, "agent_thought", {
+            "thought": f"Generating report. {len(state.confirmed_vulns)} vulnerabilities confirmed."
+        }, time.time() * 1000)
+
+        report = _generate_report(target_url, attack_surface, state.confirmed_vulns, start_time)
+
+        if email:
+            try:
+                await send_report(report, target_url, email)
+            except Exception as e:
+                print(f"[report-email-error] {e}")
+
+        # Save to Supermemory
+        clean_endpoints = [
+            ep.get("path", "") for ep in attack_surface.endpoints
+            if ep.get("path", "") not in [v.get("endpoint") for v in state.confirmed_vulns]
+        ]
+        await scan_memory.save_scan_findings(target_url, {
+            "scan_id": scan_id,
+            "date": datetime.utcnow().isoformat(),
+            "vulns": state.confirmed_vulns,
+            "clean": clean_endpoints,
+            "endpoints": [ep.get("path", "") for ep in attack_surface.endpoints],
+        })
+
+        # Finalize
+        await update_scan_record(scan_id, status="complete",
+                                  riskScore=state.risk_score,
+                                  vulnCount=len(state.confirmed_vulns))
+
+        await emit_scan_event(scan_id, "scan_complete", {
+            "vulnCount": len(state.confirmed_vulns),
+            "riskScore": state.risk_score,
+            "duration": time.time() - start_time,
+            "endpointsDiscovered": len(attack_surface.endpoints),
+        }, time.time() * 1000)
+
+        await daytona_manager.destroy_sandbox(sandbox.id)
+
+        return {
+            "scanId": scan_id,
+            "status": "complete",
+            "vulnCount": len(state.confirmed_vulns),
+            "riskScore": state.risk_score,
+            "report": report,
+        }
+
+    except Exception as e:
+        print(f"[scan-error] Scan {scan_id} failed: {e}")
+        traceback.print_exc()
+        await emit_scan_event(scan_id, "agent_thought", {
+            "thought": f"Scan error: {str(e)}"
+        }, time.time() * 1000)
+        await update_scan_record(scan_id, status="failed")
+        raise
+
+
+async def _run_analyzer(name: str, fn, attack_surface, state, scan_id, target_url, email):
+    """Wrapper that logs analyzer start/end and catches errors."""
+    agent_name = f"{name} Analyzer"
+    await emit_scan_event(scan_id, "agent_thought", {
+        "thought": f"[{name}] Analysis started"
+    }, time.time() * 1000)
+    await _emit_agent_message(scan_id, agent_name, "Recon",
+        f"Received attack surface. Beginning {name.lower()} analysis.", "request")
+    try:
+        await fn(attack_surface, state, scan_id, target_url, email)
+        vuln_count = len([v for v in state.confirmed_vulns
+                          if name.lower() in (v.get("vulnType", "") + v.get("cwe", "")).lower()
+                          or name.lower() in v.get("vulnType", "").lower()])
+        await _emit_agent_message(scan_id, agent_name, "Report Agent",
+            f"{name} analysis complete. Found {vuln_count} issues.", "finding")
+        await emit_scan_event(scan_id, "agent_thought", {
+            "thought": f"[{name}] Analysis complete"
+        }, time.time() * 1000)
+    except Exception as e:
+        print(f"[{name}-error] {e}")
+        traceback.print_exc()
+        await emit_scan_event(scan_id, "agent_thought", {
+            "thought": f"[{name}] Analysis error: {str(e)[:100]}"
+        }, time.time() * 1000)
+
+
+async def _emit_attempt(scan_id: str, endpoint: str, method: str, vuln_type: str, payload: str):
+    """Emit an exploit attempt event."""
+    await emit_scan_event(scan_id, "exploit_attempt", {
+        "endpoint": endpoint,
+        "method": method,
+        "vulnType": vuln_type,
+        "payload": str(payload)[:200],
+    }, time.time() * 1000)
+
+
+async def _analyze_injection(attack_surface: AttackSurface, state: ScanState, scan_id: str, target_url: str, email: str):
+    """Test for SQL injection and command injection on POST endpoints and forms."""
+    payloads = [
+        ("' OR '1'='1", "SQL Injection"),
+        ("' OR 1=1--", "SQL Injection"),
+        ("1' AND '1'='1", "SQL Injection"),
+        ("'; WAITFOR DELAY '0:0:3'--", "Blind SQL Injection"),
+    ]
+
+    sql_indicators = [
+        "sql syntax", "mysql", "sqlite", "postgresql", "mariadb",
+        "ora-", "unclosed quotation", "unexpected end", "syntax error",
+        "sql error", "database error", "sequelize", "prisma",
+        "typeorm", "sqlstate", "pg_", "relation \"",
+    ]
+
+    test_results = []  # Collect for Claude analysis
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=12,
+                                  headers={"User-Agent": "Mozilla/5.0 Phantom/1.0"}) as client:
+
+        # Test forms with POST actions
+        for form in attack_surface.forms:
+            action = form.get("action", "")
+            if not action:
+                continue
+            fields = form.get("fields", [])
+            if not fields:
+                continue
+
+            full_url = action if action.startswith("http") else f"{target_url.rstrip('/')}{action}"
+
+            for payload, vuln_type in payloads:
+                await _emit_attempt(scan_id, action, "POST", vuln_type, payload)
+
+                # Build form data with payload in all fields
+                form_data = {}
+                for f in fields:
+                    fname = f.get("name", "") if isinstance(f, dict) else str(f)
+                    form_data[fname] = payload
+
+                try:
+                    resp = await client.post(full_url, data=form_data, timeout=10)
+                    body = resp.text.lower()
+
+                    test_results.append({
+                        "endpoint": action, "method": "POST", "payload": payload,
+                        "status": resp.status_code, "body_snippet": body[:500],
+                        "content_type": resp.headers.get("content-type", ""),
+                    })
+
+                    if any(ind in body for ind in sql_indicators):
+                        await state.add_vuln({
+                            "vulnType": vuln_type,
+                            "severity": "critical",
+                            "endpoint": action,
+                            "method": "POST",
+                            "payload": payload,
+                            "proof": f"HTTP {resp.status_code} — SQL error indicator in response body",
+                            "cwe": "CWE-89",
+                        }, email)
+                        break
+
+                    # Also try as JSON
+                    try:
+                        resp2 = await client.post(full_url, json=form_data, timeout=10)
+                        body2 = resp2.text.lower()
+
+                        test_results.append({
+                            "endpoint": action, "method": "POST (JSON)", "payload": payload,
+                            "status": resp2.status_code, "body_snippet": body2[:500],
+                            "content_type": resp2.headers.get("content-type", ""),
+                        })
+
+                        if any(ind in body2 for ind in sql_indicators):
+                            await state.add_vuln({
+                                "vulnType": vuln_type,
+                                "severity": "critical",
+                                "endpoint": action,
+                                "method": "POST",
+                                "payload": payload,
+                                "proof": f"HTTP {resp2.status_code} — SQL error indicator in JSON response",
+                                "cwe": "CWE-89",
+                            }, email)
+                            break
+                    except Exception:
+                        pass
+
+                except Exception:
+                    continue
+
+        # Response differential analysis — timing + size
+        timing_payloads = [
+            ("1' AND SLEEP(3)--", "Time-based Blind SQL Injection"),
+            ("1'; WAITFOR DELAY '0:0:3'--", "Time-based Blind SQL Injection"),
+        ]
+
+        for form in attack_surface.forms[:5]:  # Limit to 5 forms for timing tests
+            action = form.get("action", "")
+            fields = form.get("fields", [])
+            if not action or not fields:
+                continue
+
+            full_url = action if action.startswith("http") else f"{target_url.rstrip('/')}{action}"
+
+            # Baseline request with normal values
+            baseline_data = {}
+            for f in fields:
+                fname = f.get("name", "") if isinstance(f, dict) else str(f)
+                ftype = f.get("type", "text") if isinstance(f, dict) else "text"
+                if "email" in fname.lower():
+                    baseline_data[fname] = "test@example.com"
+                elif "pass" in fname.lower():
+                    baseline_data[fname] = "TestPass123"
+                else:
+                    baseline_data[fname] = "testvalue"
+
+            try:
+                t0 = time.time()
+                baseline_resp = await client.post(full_url, data=baseline_data, timeout=10)
+                baseline_time = time.time() - t0
+                baseline_size = len(baseline_resp.text)
+
+                for payload, vuln_type in timing_payloads:
+                    inject_data = {k: payload for k in baseline_data}
+                    await _emit_attempt(scan_id, action, "POST", vuln_type, payload)
+
+                    t0 = time.time()
+                    inject_resp = await client.post(full_url, data=inject_data, timeout=15)
+                    inject_time = time.time() - t0
+                    inject_size = len(inject_resp.text)
+
+                    time_diff = inject_time - baseline_time
+                    size_diff_pct = abs(inject_size - baseline_size) / max(baseline_size, 1) * 100
+
+                    test_results.append({
+                        "endpoint": action, "method": "POST", "payload": payload,
+                        "status": inject_resp.status_code,
+                        "body_snippet": inject_resp.text[:500],
+                        "differential": {
+                            "baseline_time": round(baseline_time, 2),
+                            "inject_time": round(inject_time, 2),
+                            "time_diff": round(time_diff, 2),
+                            "baseline_size": baseline_size,
+                            "inject_size": inject_size,
+                            "size_diff_pct": round(size_diff_pct, 1),
+                        },
+                    })
+
+                    # Time-based blind SQLi: >2.5s differential
+                    if time_diff > 2.5:
+                        await state.add_vuln({
+                            "vulnType": vuln_type,
+                            "severity": "critical",
+                            "endpoint": action,
+                            "method": "POST",
+                            "payload": payload,
+                            "proof": f"Response delayed by {time_diff:.1f}s (baseline: {baseline_time:.1f}s, injected: {inject_time:.1f}s)",
+                            "cwe": "CWE-89",
+                        }, email)
+                        break
+            except Exception:
+                continue
+
+        # Also test API routes with GET params
+        for route in attack_surface.api_routes:
+            path = route.get("path", "")
+            if not path:
+                continue
+            full_url = f"{target_url.rstrip('/')}{path}"
+
+            for payload, vuln_type in payloads[:2]:  # Just first 2 for GET
+                await _emit_attempt(scan_id, path, "GET", vuln_type, payload)
+                try:
+                    resp = await client.get(full_url, params={"id": payload, "q": payload}, timeout=10)
+                    body = resp.text.lower()
+
+                    test_results.append({
+                        "endpoint": path, "method": "GET", "payload": payload,
+                        "status": resp.status_code, "body_snippet": body[:500],
+                        "content_type": resp.headers.get("content-type", ""),
+                    })
+
+                    if any(ind in body for ind in sql_indicators):
+                        await state.add_vuln({
+                            "vulnType": vuln_type,
+                            "severity": "critical",
+                            "endpoint": path,
+                            "method": "GET",
+                            "payload": payload,
+                            "proof": f"HTTP {resp.status_code} — SQL error in response",
+                            "cwe": "CWE-89",
+                        }, email)
+                        break
+                except Exception:
+                    continue
+
+    # Claude AI analysis of all collected results
+    await _claude_analyze(scan_id, "Injection", test_results, state, email)
+
+
+async def _analyze_xss(attack_surface: AttackSurface, state: ScanState, scan_id: str, target_url: str, email: str):
+    """Test for XSS. Only confirm if payload appears unescaped in HTML context."""
+    payloads = [
+        '<script>alert(1)</script>',
+        '"><img src=x onerror=alert(1)>',
+        '<svg/onload=alert(1)>',
+        "'-alert(1)-'",
+    ]
+
+    test_results = []
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=12,
+                                  headers={"User-Agent": "Mozilla/5.0 Phantom/1.0"}) as client:
+        tested = set()
+
+        for ep in attack_surface.endpoints:
+            path = ep.get("path", "/")
+            if path in tested:
+                continue
+            tested.add(path)
+
+            full_url = f"{target_url.rstrip('/')}{path}"
+
+            for payload in payloads:
+                await _emit_attempt(scan_id, path, "GET", "XSS", payload)
+                try:
+                    resp = await client.get(full_url, params={"q": payload, "search": payload, "query": payload}, timeout=10)
+                    ct = resp.headers.get("content-type", "")
+
+                    test_results.append({
+                        "endpoint": path, "method": "GET", "payload": payload,
+                        "status": resp.status_code,
+                        "body_snippet": resp.text[:500],
+                        "content_type": ct,
+                        "payload_reflected": payload in resp.text,
+                    })
+
+                    if "text/html" in ct and payload in resp.text:
+                        await state.add_vuln({
+                            "vulnType": "Reflected XSS",
+                            "severity": "high",
+                            "endpoint": path,
+                            "method": "GET",
+                            "payload": payload,
+                            "proof": f"Payload reflected unescaped in HTML response (HTTP {resp.status_code})",
+                            "cwe": "CWE-79",
+                        }, email)
+                        break
+                except Exception:
+                    continue
+
+        # XSS encoding differential — compare raw vs encoded reflection
+        encoding_tests = [
+            ('<img src=x onerror=alert(1)>', '&lt;img src=x onerror=alert(1)&gt;'),
+        ]
+        for raw_payload, encoded_payload in encoding_tests:
+            for ep in list(tested)[:10]:  # Test up to 10 already-discovered endpoints
+                full_url = f"{target_url.rstrip('/')}{ep}"
+                try:
+                    raw_resp = await client.get(full_url, params={"q": raw_payload}, timeout=10)
+                    enc_resp = await client.get(full_url, params={"q": encoded_payload}, timeout=10)
+
+                    raw_reflected = raw_payload in raw_resp.text
+                    enc_reflected = encoded_payload in enc_resp.text
+
+                    if raw_reflected and not enc_reflected:
+                        test_results.append({
+                            "endpoint": ep, "method": "GET",
+                            "payload": raw_payload,
+                            "status": raw_resp.status_code,
+                            "body_snippet": raw_resp.text[:500],
+                            "encoding_differential": True,
+                            "raw_reflected": True,
+                            "encoded_reflected": False,
+                        })
+                except Exception:
+                    continue
+
+        # Test forms too
+        for form in attack_surface.forms:
+            action = form.get("action", "")
+            fields = form.get("fields", [])
+            if not action or not fields:
+                continue
+
+            full_url = action if action.startswith("http") else f"{target_url.rstrip('/')}{action}"
+            method = form.get("method", "POST").upper()
+
+            for payload in payloads[:2]:
+                await _emit_attempt(scan_id, action, method, "Stored XSS", payload)
+                form_data = {(f.get("name") if isinstance(f, dict) else str(f)): payload for f in fields}
+                try:
+                    if method == "POST":
+                        resp = await client.post(full_url, data=form_data, timeout=10)
+                    else:
+                        resp = await client.get(full_url, params=form_data, timeout=10)
+
+                    test_results.append({
+                        "endpoint": action, "method": method, "payload": payload,
+                        "status": resp.status_code,
+                        "body_snippet": resp.text[:500],
+                        "content_type": resp.headers.get("content-type", ""),
+                        "payload_reflected": payload in resp.text,
+                    })
+
+                    if "text/html" in resp.headers.get("content-type", "") and payload in resp.text:
+                        await state.add_vuln({
+                            "vulnType": "XSS via Form",
+                            "severity": "high",
+                            "endpoint": action,
+                            "method": method,
+                            "payload": payload,
+                            "proof": f"Payload reflected unescaped after form submission",
+                            "cwe": "CWE-79",
+                        }, email)
+                        break
+                except Exception:
+                    continue
+
+    # Claude AI analysis
+    await _claude_analyze(scan_id, "XSS", test_results, state, email)
+
+
+async def _analyze_auth(attack_surface: AttackSurface, state: ScanState, scan_id: str, target_url: str, email: str):
+    """Test authentication endpoints for weak creds and missing protections."""
+    test_results = []
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=12,
+                                  headers={"User-Agent": "Mozilla/5.0 Phantom/1.0"}) as client:
+
+        for flow in attack_surface.auth_flows:
+            endpoint = flow.get("endpoint", "")
+            if not endpoint:
+                continue
+            full_url = endpoint if endpoint.startswith("http") else f"{target_url.rstrip('/')}{endpoint}"
+            fields = flow.get("fields", [])
+
+            # Test weak creds
+            weak_creds = [
+                {"email": "admin@admin.com", "password": "admin123"},
+                {"email": "admin", "password": "admin"},
+                {"email": "test@test.com", "password": "test"},
+                {"email": "admin@example.com", "password": "password"},
+            ]
+
+            for creds in weak_creds:
+                await _emit_attempt(scan_id, endpoint, "POST", "Weak Credentials", json.dumps(creds))
+                try:
+                    # Try both form-encoded and JSON
+                    for content_fn in [
+                        lambda: client.post(full_url, data=creds, timeout=10),
+                        lambda: client.post(full_url, json=creds, timeout=10),
+                    ]:
+                        resp = await content_fn()
+                        try:
+                            resp_data = resp.json()
+                        except Exception:
+                            resp_data = {}
+
+                        test_results.append({
+                            "endpoint": endpoint, "method": "POST",
+                            "payload": json.dumps(creds),
+                            "status": resp.status_code,
+                            "body_snippet": resp.text[:500],
+                            "has_token": bool(resp_data.get("token") or resp_data.get("access_token")),
+                            "redirect": resp.headers.get("location", ""),
+                        })
+
+                        # Look for success indicators
+                        success = False
+                        if resp.status_code == 200 and resp_data:
+                            if any(resp_data.get(k) for k in ["token", "access_token", "jwt",
+                                                                "session", "authentication", "user"]):
+                                success = True
+                            # Check for redirect to dashboard/home
+                        if resp.status_code in (301, 302, 303) and resp.headers.get("location"):
+                            loc = resp.headers.get("location", "").lower()
+                            if any(w in loc for w in ["dashboard", "home", "profile", "admin"]):
+                                success = True
+
+                        if success:
+                            await state.add_vuln({
+                                "vulnType": "Weak Credentials",
+                                "severity": "high",
+                                "endpoint": endpoint,
+                                "method": "POST",
+                                "payload": json.dumps(creds),
+                                "proof": f"Authentication succeeded with {creds.get('email')}:{creds.get('password')} (HTTP {resp.status_code})",
+                                "cwe": "CWE-521",
+                            }, email)
+                            # Cross-agent intel
+                            await _emit_agent_message(scan_id, "Auth Analyzer", "IDOR Analyzer",
+                                f"Weak creds found ({creds.get('email')}) — try privileged access with these credentials.",
+                                "finding")
+                            break
+                except Exception:
+                    continue
+
+            # Test rate limiting
+            await _emit_attempt(scan_id, endpoint, "POST", "Rate Limiting", "10 rapid requests")
+            try:
+                for _ in range(10):
+                    await client.post(full_url, data={"email": "ratelimit@test.com", "password": "wrong"}, timeout=5)
+                resp = await client.post(full_url, data={"email": "ratelimit@test.com", "password": "wrong"}, timeout=5)
+
+                test_results.append({
+                    "endpoint": endpoint, "method": "POST",
+                    "payload": "11 rapid login attempts",
+                    "status": resp.status_code,
+                    "body_snippet": resp.text[:300],
+                    "test_type": "rate_limiting",
+                })
+
+                if resp.status_code not in (429, 403):
+                    await state.add_vuln({
+                        "vulnType": "Missing Rate Limiting",
+                        "severity": "medium",
+                        "endpoint": endpoint,
+                        "method": "POST",
+                        "payload": "11 rapid login attempts with wrong password",
+                        "proof": f"No rate limiting detected after 11 rapid requests (HTTP {resp.status_code})",
+                        "cwe": "CWE-307",
+                    }, email)
+            except Exception:
+                pass
+
+    # Claude AI analysis
+    await _claude_analyze(scan_id, "Auth", test_results, state, email)
+
+
+async def _analyze_ssrf(attack_surface: AttackSurface, state: ScanState, scan_id: str, target_url: str, email: str):
+    """Test for SSRF on endpoints that might accept URLs."""
+    payloads = [
+        # AWS metadata
+        ("http://169.254.169.254/latest/meta-data/", ["ami-id", "instance-id", "meta-data"], {}),
+        # GCP metadata
+        ("http://metadata.google.internal/computeMetadata/v1/", ["project-id", "instance", "attributes"],
+         {"Metadata-Flavor": "Google"}),
+        # Azure metadata
+        ("http://169.254.169.254/metadata/instance?api-version=2021-02-01", ["compute", "vmId", "subscriptionId"],
+         {"Metadata": "true"}),
+        # Local access
+        ("http://127.0.0.1:22", ["ssh-", "openssh"], {}),
+        ("file:///etc/passwd", ["root:x:0", "root:*:0"], {}),
+        # IPv6 bypasses
+        ("http://[::1]/", ["html", "head", "body"], {}),
+        ("http://[::ffff:127.0.0.1]/", ["html", "head", "body"], {}),
+        # URL parser confusion
+        ("http://0x7f000001/", ["html", "head", "body"], {}),
+        ("http://0177.0.0.1/", ["html", "head", "body"], {}),
+        ("http://2130706433/", ["html", "head", "body"], {}),
+        # Redirect-based SSRF
+        ("http://httpbin.org/redirect-to?url=http://169.254.169.254/latest/meta-data/",
+         ["ami-id", "instance-id", "meta-data"], {}),
+    ]
+
+    # Only test endpoints/params likely to accept URLs
+    url_params = ["url", "link", "href", "src", "redirect", "next", "target", "callback", "return", "goto", "dest"]
+    test_results = []
+
+    async with httpx.AsyncClient(follow_redirects=False, timeout=12,
+                                  headers={"User-Agent": "Mozilla/5.0 Phantom/1.0"}) as client:
+
+        for ep in attack_surface.endpoints:
+            path = ep.get("path", "/")
+            params = ep.get("params", [])
+            method = ep.get("method", "GET").upper()
+            full_url = f"{target_url.rstrip('/')}{path}"
+
+            # Check if any param name suggests URL input
+            has_url_param = any(p.lower() in url_params for p in params) if params else False
+            path_suggests_url = any(w in path.lower() for w in ["proxy", "fetch", "redirect", "url", "link", "callback"])
+
+            if not has_url_param and not path_suggests_url:
+                continue
+
+            for payload, indicators, extra_headers in payloads:
+                await _emit_attempt(scan_id, path, method, "SSRF", payload)
+                try:
+                    req_headers = {"User-Agent": "Mozilla/5.0 Phantom/1.0"}
+                    req_headers.update(extra_headers)
+                    if method == "POST":
+                        resp = await client.post(full_url, json={"url": payload}, headers=req_headers, timeout=10)
+                    else:
+                        resp = await client.get(full_url, params={"url": payload}, headers=req_headers, timeout=10)
+
+                    body = resp.text.lower()
+
+                    test_results.append({
+                        "endpoint": path, "method": method, "payload": payload,
+                        "status": resp.status_code, "body_snippet": body[:500],
+                        "redirect": resp.headers.get("location", ""),
+                        "extra_headers": extra_headers if extra_headers else None,
+                    })
+
+                    if any(ind in body for ind in indicators):
+                        ssrf_type = "SSRF"
+                        if "metadata" in payload.lower() or "169.254.169.254" in payload:
+                            ssrf_type = "SSRF (Cloud Metadata)"
+                        elif "redirect" in payload.lower():
+                            ssrf_type = "SSRF (Redirect-based)"
+                        elif any(x in payload for x in ["0x7f", "0177", "2130706433", "[::1]", "[::ffff"]):
+                            ssrf_type = "SSRF (IP Bypass)"
+                        await state.add_vuln({
+                            "vulnType": ssrf_type,
+                            "severity": "critical",
+                            "endpoint": path,
+                            "method": method,
+                            "payload": payload,
+                            "proof": f"Internal resource data leaked in response (HTTP {resp.status_code})",
+                            "cwe": "CWE-918",
+                        }, email)
+                        break
+                except Exception:
+                    continue
+
+    # Claude AI analysis
+    await _claude_analyze(scan_id, "SSRF", test_results, state, email)
+
+
+async def _analyze_idor(attack_surface: AttackSurface, state: ScanState, scan_id: str, target_url: str, email: str):
+    """Test for IDOR by accessing resources with sequential IDs."""
+    test_results = []
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=12,
+                                  headers={"User-Agent": "Mozilla/5.0 Phantom/1.0"}) as client:
+
+        for ep in attack_surface.endpoints:
+            path = ep.get("path", "/")
+
+            # Look for patterns like /users/1, /api/items/123, etc.
+            if not re.search(r'/\d+', path):
+                continue
+
+            # Try adjacent IDs
+            for test_id in [1, 2, 0, 999]:
+                test_path = re.sub(r'/\d+', f'/{test_id}', path)
+                full_url = f"{target_url.rstrip('/')}{test_path}"
+
+                await _emit_attempt(scan_id, test_path, "GET", "IDOR", f"ID={test_id}")
+                try:
+                    resp = await client.get(full_url, timeout=10)
+
+                    test_results.append({
+                        "endpoint": test_path, "method": "GET",
+                        "payload": f"ID={test_id}",
+                        "status": resp.status_code,
+                        "body_snippet": resp.text[:500],
+                    })
+
+                    if resp.status_code == 200:
+                        try:
+                            data = resp.json()
+                            if data and isinstance(data, dict):
+                                sensitive_fields = ["email", "username", "phone", "address",
+                                                     "password", "token", "secret", "ssn", "credit"]
+                                found = [k for k in data.keys() if any(s in k.lower() for s in sensitive_fields)]
+                                if found:
+                                    await state.add_vuln({
+                                        "vulnType": "IDOR",
+                                        "severity": "high",
+                                        "endpoint": re.sub(r'/\d+', '/{id}', path),
+                                        "method": "GET",
+                                        "payload": f"Sequential ID access: {test_path}",
+                                        "proof": f"Sensitive data ({', '.join(found)}) accessible with arbitrary ID (HTTP 200)",
+                                        "cwe": "CWE-639",
+                                    }, email)
+                                    return  # One IDOR finding is enough
+                        except Exception:
+                            pass
+                except Exception:
+                    continue
+
+        # Also try API routes with ID params
+        for route in attack_surface.api_routes:
+            path = route.get("path", "")
+            if not path or re.search(r'/\d+', path):
+                continue  # Already tested above
+
+            # Try appending IDs
+            for test_id in [1, 2]:
+                test_path = f"{path.rstrip('/')}/{test_id}"
+                full_url = f"{target_url.rstrip('/')}{test_path}"
+
+                await _emit_attempt(scan_id, test_path, "GET", "IDOR", f"Appended ID={test_id}")
+                try:
+                    resp = await client.get(full_url, timeout=10)
+
+                    test_results.append({
+                        "endpoint": test_path, "method": "GET",
+                        "payload": f"Appended ID={test_id}",
+                        "status": resp.status_code,
+                        "body_snippet": resp.text[:500],
+                    })
+
+                    if resp.status_code == 200:
+                        try:
+                            data = resp.json()
+                            if data and isinstance(data, (dict, list)):
+                                if isinstance(data, dict):
+                                    sensitive_fields = ["email", "username", "phone", "password", "token"]
+                                    found = [k for k in data.keys() if any(s in k.lower() for s in sensitive_fields)]
+                                    if found:
+                                        await state.add_vuln({
+                                            "vulnType": "IDOR",
+                                            "severity": "high",
+                                            "endpoint": f"{path}/{{id}}",
+                                            "method": "GET",
+                                            "payload": f"Accessing {test_path} without auth",
+                                            "proof": f"Data with sensitive fields ({', '.join(found)}) accessible (HTTP 200)",
+                                            "cwe": "CWE-639",
+                                        }, email)
+                                        return
+                        except Exception:
+                            pass
+                except Exception:
+                    continue
+
+    # Claude AI analysis
+    await _claude_analyze(scan_id, "IDOR", test_results, state, email)
+
+
+async def _analyze_architecture(attack_surface: AttackSurface, state: ScanState, scan_id: str, target_url: str, email: str):
+    """Use Claude Sonnet to reason about architectural authorization vulnerabilities."""
+    await _emit_agent_message(scan_id, "Architecture Analyzer", "Recon",
+        "Analyzing application architecture for authorization vulnerabilities.", "request")
+
+    # Build surface summary (capped sizes to fit context)
+    surface_summary = {
+        "endpoints": [{"path": ep.get("path"), "method": ep.get("method"), "statusCode": ep.get("statusCode"),
+                       "authRequired": ep.get("authRequired"), "source": ep.get("source")}
+                      for ep in attack_surface.endpoints[:50]],
+        "forms": attack_surface.forms[:20],
+        "auth_flows": attack_surface.auth_flows,
+        "api_routes": [{"method": r.get("method"), "path": r.get("path")} for r in attack_surface.api_routes[:30]],
+        "tech_stack": attack_surface.tech_stack,
+        "subdomains": [s.get("subdomain") if isinstance(s, dict) else s for s in attack_surface.subdomains[:10]],
+    }
+
+    system = """You are an expert application security architect performing black-box authorization analysis.
+Given the attack surface of a web application, identify potential architectural authorization vulnerabilities.
+
+Analyze for these 6 patterns:
+1. **IDOR patterns** — endpoints with IDs like /api/users/123, /orders/456
+2. **Subscription tier bypass** — premium/billing/pro API routes that may lack enforcement
+3. **Team/org boundary violations** — /api/team/{id}/ patterns where cross-tenant access may be possible
+4. **Workflow state bypass** — checkout/verify/setup multi-step flows where steps can be skipped
+5. **Role confusion** — admin endpoints returning non-403 to unauthenticated requests
+6. **API version discrepancies** — /api/v1/ vs /api/v2/ where older versions may lack controls
+
+For each finding, assign a confidence score:
+- LOW (30-49%): pattern suggests possible vuln but common in secure apps too
+- MEDIUM (50-74%): strong structural indicators, likely exploitable
+- HIGH (75-95%): very strong indicators, high probability of exploitation
+
+Return ONLY a JSON array. Each object must have:
+- vulnType: string (prefix with "Hypothesized: ", e.g. "Hypothesized: IDOR")
+- severity: "low" | "medium" | "high" (capped by confidence: low confidence → low severity max, medium → medium cap, high → natural severity)
+- endpoint: string (the specific endpoint or pattern)
+- method: "GET" | "POST"
+- payload: string (what an attacker would try)
+- proof: string (why this pattern is suspicious — cite specific endpoints/routes)
+- confidence: number (30-95)
+- cwe: string
+
+If no patterns found, return []. Be analytical, not speculative."""
+
+    prompt = f"Analyze this attack surface for architectural authorization vulnerabilities:\n\n{json.dumps(surface_summary, indent=2, default=str)[:10000]}"
+
+    try:
+        raw = await asyncio.to_thread(call_sonnet, prompt, system)
+        match = re.search(r'\[.*\]', raw, re.DOTALL)
+        if not match:
+            return
+        vulns = json.loads(match.group())
+        if not isinstance(vulns, list):
+            return
+
+        for v in vulns:
+            if not isinstance(v, dict):
+                continue
+            if not v.get("vulnType") or not v.get("endpoint"):
+                continue
+
+            confidence = v.get("confidence", 50)
+            # Cap severity by confidence
+            raw_severity = v.get("severity", "low")
+            if confidence < 50:
+                capped_severity = "low"
+            elif confidence < 75:
+                capped_severity = "medium" if raw_severity in ("medium", "high", "critical") else raw_severity
+            else:
+                capped_severity = raw_severity
+
+            await state.add_vuln({
+                "vulnType": v.get("vulnType", "Hypothesized Vulnerability"),
+                "severity": capped_severity,
+                "endpoint": v.get("endpoint", ""),
+                "method": v.get("method", "GET"),
+                "payload": v.get("payload", ""),
+                "proof": f"[Confidence: {confidence}%] {v.get('proof', 'Architectural analysis')}",
+                "cwe": v.get("cwe", ""),
+            }, email)
+
+            await _emit_agent_message(scan_id, "Architecture Analyzer", "Report Agent",
+                f"Hypothesized {capped_severity.upper()} vuln ({confidence}% confidence): {v.get('vulnType')} at {v.get('endpoint')}",
+                "alert" if capped_severity in ("high", "critical") else "finding")
+
+    except Exception as e:
+        print(f"[architecture-analyzer-error] {e}")
+        traceback.print_exc()
+
+
+async def _check_security_headers_deep(attack_surface: AttackSurface, state: ScanState, scan_id: str, target_url: str, email: str):
+    """Deep security header analysis — root check + per-endpoint inconsistency detection."""
+    required_headers = {
+        "strict-transport-security": ("Missing HSTS", "medium", "CWE-319"),
+        "x-content-type-options": ("Missing X-Content-Type-Options", "low", "CWE-16"),
+        "x-frame-options": ("Missing X-Frame-Options (Clickjacking)", "medium", "CWE-1021"),
+        "content-security-policy": ("Missing Content-Security-Policy", "medium", "CWE-16"),
+    }
+
+    severity_bump = {"low": "medium", "medium": "high", "high": "critical", "critical": "critical"}
+
+    await _emit_agent_message(scan_id, "Header Analyzer", "Recon",
+        "Analyzing security headers across all discovered endpoints.", "request")
+
+    await _emit_attempt(scan_id, "/", "GET", "Security Headers", "Deep header analysis")
+
+    # 1. Root check (backward compat)
+    for header, (vuln_type, severity, cwe) in required_headers.items():
+        if header not in attack_surface.headers:
+            await state.add_vuln({
+                "vulnType": vuln_type,
+                "severity": severity,
+                "endpoint": "/",
+                "method": "GET",
+                "payload": f"Header '{header}' not present",
+                "proof": f"Response missing security header: {header}",
+                "cwe": cwe,
+            }, email)
+
+    # 2. Per-endpoint inconsistency detection
+    ep_headers = attack_surface.endpoint_headers
+    if len(ep_headers) < 2:
+        await _emit_agent_message(scan_id, "Header Analyzer", "Report Agent",
+            f"Header analysis complete. Checked {len(ep_headers)} endpoint(s).", "finding")
+        return
+
+    # Prioritize auth endpoints, then sample up to 10 others
+    auth_paths = [p for p in ep_headers if any(w in p.lower() for w in
+                  ["login", "signin", "signup", "register", "auth", "oauth", "admin"])]
+    other_paths = [p for p in ep_headers if p not in auth_paths][:10]
+    check_paths = list(set(auth_paths + other_paths))
+
+    if not check_paths:
+        check_paths = list(ep_headers.keys())[:10]
+
+    inconsistencies_found = 0
+    for header, (vuln_type, base_severity, cwe) in required_headers.items():
+        present_on = [p for p in check_paths if header in ep_headers.get(p, {})]
+        missing_from = [p for p in check_paths if header not in ep_headers.get(p, {})]
+
+        # Inconsistency: header present on some paths but missing from others
+        if present_on and missing_from:
+            bumped_severity = severity_bump.get(base_severity, base_severity)
+            present_str = ", ".join(present_on[:3])
+            missing_str = ", ".join(missing_from[:3])
+            await state.add_vuln({
+                "vulnType": f"Inconsistent {vuln_type}",
+                "severity": bumped_severity,
+                "endpoint": missing_from[0],
+                "method": "GET",
+                "payload": f"Header '{header}' inconsistent across endpoints",
+                "proof": f"Present on [{present_str}] but missing from [{missing_str}]",
+                "cwe": cwe,
+            }, email)
+            inconsistencies_found += 1
+
+    await _emit_agent_message(scan_id, "Header Analyzer", "Report Agent",
+        f"Header analysis complete. Checked {len(check_paths)} endpoints, found {inconsistencies_found} inconsistencies.",
+        "finding" if inconsistencies_found > 0 else "request")
+
+
+def _generate_report(target_url: str, attack_surface: AttackSurface, confirmed_vulns: list, start_time: float) -> str:
+    """Generate markdown pentest report."""
+    duration = time.time() - start_time
+
+    lines = [
+        "# Phantom Penetration Test Report",
+        "",
+        f"**Target:** {target_url}",
+        f"**Date:** {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
+        f"**Duration:** {duration:.0f} seconds",
+        f"**Method:** Fully autonomous black-box (no source code)",
+        f"**Endpoints Discovered:** {len(attack_surface.endpoints)}",
+        f"**Vulnerabilities Confirmed:** {len(confirmed_vulns)}",
+        "",
+    ]
+
+    if attack_surface.tech_stack:
+        lines.append("**Detected Technology:**")
+        for k, v in attack_surface.tech_stack.items():
+            lines.append(f"- {k}: {v}")
+        lines.append("")
+
+    lines.extend(["---", "", "## Executive Summary", ""])
+
+    if not confirmed_vulns:
+        lines.append("No confirmed vulnerabilities were found during this scan.")
+    else:
+        by_sev = {}
+        for v in confirmed_vulns:
+            s = v.get("severity", "medium")
+            by_sev[s] = by_sev.get(s, 0) + 1
+
+        lines.append(f"This assessment identified **{len(confirmed_vulns)} vulnerabilities**:")
+        for s in ["critical", "high", "medium", "low"]:
+            if by_sev.get(s):
+                lines.append(f"- {s.capitalize()}: {by_sev[s]}")
+
+    lines.extend(["", "---", "", "## Detailed Findings", ""])
+
+    for i, vuln in enumerate(confirmed_vulns, 1):
+        lines.extend([
+            f"### {i}. {vuln.get('vulnType', 'Unknown')} [{vuln.get('severity', 'medium').upper()}]",
+            "",
+            f"**Endpoint:** `{vuln.get('method', 'POST')} {vuln.get('endpoint', '?')}`",
+            f"**CWE:** {vuln.get('cwe', 'N/A')}",
+            "",
+            "**Payload:**",
+            "```",
+            str(vuln.get('payload', 'N/A')),
+            "```",
+            "",
+            f"**Evidence:** {vuln.get('proof', 'N/A')}",
+            "",
+            "---",
+            "",
+        ])
+
+    lines.extend([
+        "## Recommendations",
+        "",
+        "1. Address critical and high severity findings immediately",
+        "2. Implement input validation on all user-controlled parameters",
+        "3. Add security headers (HSTS, CSP, X-Frame-Options, X-Content-Type-Options)",
+        "4. Enable rate limiting on authentication endpoints",
+        "5. Review access controls on all API endpoints",
+        "",
+        "---",
+        "",
+        "*Report generated by Phantom — Autonomous Black-Box Pentesting*",
+    ])
+
+    return "\n".join(lines)
