@@ -50,18 +50,27 @@ class ClickjackingAnalyzer(BaseAnalyzer):
                 })
 
                 if not has_xfo and not has_csp_frame:
-                    # Determine severity based on page type
-                    severity = "low"
-                    if any(w in path.lower() for w in ["login", "auth", "payment", "checkout"]):
-                        severity = "medium"
-                    elif any(w in path.lower() for w in ["admin", "settings", "account"]):
-                        severity = "medium"
+                    # Only report for pages that have state-changing actions
+                    # (forms, buttons) — missing frame protection on static pages is not exploitable
+                    has_forms = any(
+                        f.get("pageUrl", "").rstrip("/") == path.rstrip("/")
+                        for f in attack_surface.forms
+                    )
+                    has_auth = any(
+                        flow.get("endpoint", "").rstrip("/") == path.rstrip("/")
+                        for flow in attack_surface.auth_flows
+                    )
 
-                    await self.add_finding(state,
-                        "Clickjacking (Missing Frame Protection)", severity,
-                        path, "GET", "No X-Frame-Options or CSP frame-ancestors",
-                        f"Page at {path} can be embedded in iframes — no X-Frame-Options (got: '{xfo or 'none'}') or CSP frame-ancestors",
-                        "CWE-1021", email)
+                    if has_forms or has_auth:
+                        severity = "low"
+                        if any(w in path.lower() for w in ["login", "auth", "payment", "checkout"]):
+                            severity = "medium"
+                        await self.add_finding(state,
+                            "Clickjacking (Missing Frame Protection)", severity,
+                            path, "GET", "No X-Frame-Options or CSP frame-ancestors",
+                            f"Page at {path} has forms/auth and can be embedded in iframes — "
+                            f"no X-Frame-Options (got: '{xfo or 'none'}') or CSP frame-ancestors",
+                            "CWE-1021", email)
 
             await self.claude_analyze(scan_id, test_results, state, email)
         finally:

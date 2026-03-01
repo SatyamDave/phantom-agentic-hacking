@@ -47,32 +47,39 @@ class CorsAnalyzer(BaseAnalyzer):
                         "acao": acao, "acac": acac,
                     })
 
-                    # Wildcard with credentials = critical
+                    # Wildcard with credentials — browsers reject this per spec,
+                    # so it's a misconfiguration but not directly exploitable
                     if acao == "*" and acac.lower() == "true":
                         await self.add_finding(state,
-                            "CORS Misconfiguration (Wildcard + Credentials)", "critical",
+                            "CORS Misconfiguration (Wildcard + Credentials)", "medium",
                             path, "GET", f"Origin: {origin}",
-                            f"Access-Control-Allow-Origin: * with Access-Control-Allow-Credentials: true",
+                            f"Access-Control-Allow-Origin: * with Access-Control-Allow-Credentials: true. "
+                            f"Browsers reject this per CORS spec, but indicates misconfigured CORS that may "
+                            f"fall back to origin reflection in some server frameworks.",
                             "CWE-942", email)
                         break
 
-                    # Origin reflection = high
+                    # Origin reflection with credentials = high (actually exploitable)
+                    # Origin reflection without credentials = low (limited impact)
                     if acao == origin and origin != "null":
-                        severity = "high" if acac.lower() == "true" else "medium"
-                        await self.add_finding(state,
-                            "CORS Misconfiguration (Origin Reflection)", severity,
-                            path, "GET", f"Origin: {origin}",
-                            f"Server reflects arbitrary Origin '{origin}' in ACAO header (credentials: {acac})",
-                            "CWE-942", email)
+                        if acac.lower() == "true":
+                            await self.add_finding(state,
+                                "CORS Misconfiguration (Origin Reflection + Credentials)", "high",
+                                path, "GET", f"Origin: {origin}",
+                                f"Server reflects arbitrary Origin '{origin}' with credentials allowed — "
+                                f"attacker site can read authenticated responses cross-origin",
+                                "CWE-942", email)
+                        # Without credentials, only flag for Claude to review
                         break
 
-                    # Null origin accepted = medium
+                    # Null origin accepted = low (requires sandboxed iframe, limited attack surface)
                     if origin == "null" and acao == "null":
-                        await self.add_finding(state,
-                            "CORS Misconfiguration (Null Origin)", "medium",
-                            path, "GET", "Origin: null",
-                            "Server accepts null origin — exploitable via sandboxed iframes",
-                            "CWE-942", email)
+                        if acac.lower() == "true":
+                            await self.add_finding(state,
+                                "CORS Misconfiguration (Null Origin + Credentials)", "medium",
+                                path, "GET", "Origin: null",
+                                "Server accepts null origin with credentials — exploitable via sandboxed iframes",
+                                "CWE-942", email)
                         break
 
             # Also test preflight

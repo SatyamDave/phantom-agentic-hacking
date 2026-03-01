@@ -50,15 +50,28 @@ function getAgentColor(name: string): string {
   return colors[agentId] || '#a1a1aa'
 }
 
+// Analyzer display config
+const ANALYZER_CONFIG: Record<string, { color: string; icon: string }> = {
+  'Injection': { color: '#ef4444', icon: '💉' },
+  'XSS': { color: '#f97316', icon: '⚡' },
+  'Auth': { color: '#f59e0b', icon: '🔐' },
+  'SSRF': { color: '#a78bfa', icon: '🌐' },
+  'IDOR': { color: '#a78bfa', icon: '🔍' },
+  'Architecture': { color: '#6366f1', icon: '🏗' },
+}
+
+type CenterView = 'warroom' | 'arena' | 'feed' | 'network'
+
 export default function MissionControl({ scanId, targetUrl, isReplay, onBack, onBreachDemo, onPoCDemo }: Props) {
   const rawEvents = useQuery(api.queries.getScanEvents, { scanId })
   const events: ScanEvent[] = (rawEvents ?? []) as ScanEvent[]
   const scan = useQuery(api.queries.getScan, { scanId }) as { riskScore?: number; status?: string } | null
 
   const feedRef = useRef<HTMLDivElement>(null)
-  const [centerView, setCenterView] = useState<'arena' | 'feed'>('arena')
+  const networkRef = useRef<HTMLDivElement>(null)
+  const [centerView, setCenterView] = useState<CenterView>('warroom')
 
-  // Derive data from events
+  // === Derive data from events ===
   const agentMessages = useMemo(() => {
     return events
       .filter((e: ScanEvent) => e.type === 'agent_message')
@@ -109,6 +122,94 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
   const isComplete = events.some((e: ScanEvent) => e.type === 'scan_complete')
   const isRunning = scan?.status === 'running'
 
+  // === NEW: Analyzer lifecycle events ===
+  const analyzerStates = useMemo(() => {
+    const states: Record<string, {
+      status: 'queued' | 'running' | 'complete' | 'error'
+      testsRun: number
+      estimatedTests: number
+      vulnsFound: number
+      duration: number
+      error?: string
+    }> = {}
+
+    // Init all analyzers as queued
+    Object.keys(ANALYZER_CONFIG).forEach(name => {
+      states[name] = { status: 'queued', testsRun: 0, estimatedTests: 0, vulnsFound: 0, duration: 0 }
+    })
+
+    events.forEach((e: ScanEvent) => {
+      const analyzer = e.payload?.analyzer
+      if (!analyzer) return
+
+      if (e.type === 'analyzer_started') {
+        states[analyzer] = {
+          status: 'running',
+          testsRun: 0,
+          estimatedTests: e.payload?.estimatedTests || 0,
+          vulnsFound: 0,
+          duration: 0,
+        }
+      } else if (e.type === 'analyzer_progress') {
+        if (states[analyzer]) {
+          states[analyzer].testsRun = e.payload?.testsRun || states[analyzer].testsRun
+          states[analyzer].vulnsFound = e.payload?.vulnsFound || states[analyzer].vulnsFound
+        }
+      } else if (e.type === 'analyzer_complete') {
+        if (states[analyzer]) {
+          states[analyzer].status = e.payload?.error ? 'error' : 'complete'
+          states[analyzer].vulnsFound = e.payload?.vulnsFound || 0
+          states[analyzer].duration = e.payload?.duration || 0
+          states[analyzer].error = e.payload?.error
+          // Set tests to estimated when complete
+          states[analyzer].testsRun = states[analyzer].estimatedTests || states[analyzer].testsRun
+        }
+      }
+    })
+
+    return states
+  }, [events])
+
+  // === NEW: Recon summary ===
+  const reconSummary = useMemo(() => {
+    const summaryEvents = events.filter((e: ScanEvent) => e.type === 'recon_summary')
+    return summaryEvents.length > 0 ? summaryEvents[summaryEvents.length - 1].payload : null
+  }, [events])
+
+  // === NEW: HTTP requests for network waterfall ===
+  const httpRequests = useMemo(() => {
+    return events
+      .filter((e: ScanEvent) => e.type === 'http_request')
+      .map((e: ScanEvent) => ({
+        method: e.payload?.method || 'GET',
+        endpoint: e.payload?.endpoint || '/',
+        status: e.payload?.status || 0,
+        durationMs: e.payload?.durationMs || 0,
+        analyzer: e.payload?.analyzer || '',
+        anomaly: e.payload?.anomaly || '',
+        timestamp: e.timestamp,
+      }))
+  }, [events])
+
+  // === NEW: Claude reasoning events ===
+  const claudeReasoning = useMemo(() => {
+    return events
+      .filter((e: ScanEvent) => e.type === 'claude_reasoning')
+      .map((e: ScanEvent) => ({
+        analyzer: e.payload?.analyzer || '',
+        phase: e.payload?.phase || '',
+        message: e.payload?.message || '',
+        findingCount: e.payload?.findingCount,
+        timestamp: e.timestamp,
+      }))
+  }, [events])
+
+  // === NEW: Security posture from recon_summary ===
+  const securityPosture = useMemo(() => {
+    if (!reconSummary?.securityHeaders) return null
+    return reconSummary.securityHeaders as Record<string, Record<string, boolean>>
+  }, [reconSummary])
+
   // Agent activity tracking
   const lastActiveTime: Record<string, number> = useMemo(() => {
     const times: Record<string, number> = {}
@@ -126,48 +227,25 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
     return last && (Date.now() - last < 10000)
   }
 
-  const getLastThoughtForAgent = (agentKey: string): string => {
-    const agentNames: Record<string, string> = {
-      'RECON': '[Recon]',
-      'INJECTION': '[Injection]',
-      'XSS': '[XSS]',
-      'AUTH': '[Auth]',
-      'SSRF/IDOR': '[SSRF]|[IDOR]',
-      'REPORT': '[Report]',
-    }
-    const pattern = agentNames[agentKey]
-    if (!pattern) return '—'
-
-    for (let i = thoughts.length - 1; i >= 0; i--) {
-      const thought = thoughts[i].thought
-      if (pattern.includes('|')) {
-        // Multiple patterns
-        const patterns = pattern.split('|')
-        if (patterns.some(p => thought.includes(p))) {
-          return thought.replace(/^\[.*?\]\s*/, '').slice(0, 40)
-        }
-      } else {
-        if (thought.includes(pattern)) {
-          return thought.replace(/^\[.*?\]\s*/, '').slice(0, 40)
-        }
-      }
-    }
-    return '—'
-  }
-
-  // Auto-scroll agent comms feed
+  // Auto-scroll
   useEffect(() => {
     if (feedRef.current) {
       feedRef.current.scrollTo({ top: feedRef.current.scrollHeight, behavior: 'smooth' })
     }
   }, [agentMessages.length])
 
+  useEffect(() => {
+    if (networkRef.current) {
+      networkRef.current.scrollTo({ top: networkRef.current.scrollHeight, behavior: 'smooth' })
+    }
+  }, [httpRequests.length])
+
   const hasScreenshots = useMemo(() =>
     events.some(e => e.type === 'screenshot' && e.payload?.url), [events])
 
   // Auto-switch to browser feed when first screenshot arrives
   useEffect(() => {
-    if (hasScreenshots && centerView === 'arena') setCenterView('feed')
+    if (hasScreenshots && centerView === 'warroom') setCenterView('feed')
   }, [hasScreenshots])
 
   // Severity summary
@@ -185,10 +263,26 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
 
   const riskColor = latestRisk === 0 ? '#52525b' : latestRisk <= 30 ? '#22c55e' : latestRisk <= 60 ? '#f59e0b' : '#ef4444'
 
+  // Risk breakdown
+  const riskBreakdown = useMemo(() => ({
+    critical: { count: severityCounts.critical, pts: severityCounts.critical * 20 },
+    high: { count: severityCounts.high, pts: severityCounts.high * 10 },
+    medium: { count: severityCounts.medium, pts: severityCounts.medium * 5 },
+    low: { count: severityCounts.low, pts: severityCounts.low * 2 },
+  }), [severityCounts])
+
+  // Total request counter
+  const totalRequests = httpRequests.length + exploits.length
+
+  // Active analyzers count
+  const activeAnalyzers = Object.values(analyzerStates).filter(a => a.status === 'running').length
+  const completeAnalyzers = Object.values(analyzerStates).filter(a => a.status === 'complete').length
+  const totalAnalyzers = Object.keys(ANALYZER_CONFIG).length
+
   return (
     <div className="flex flex-col h-screen bg-[#080808]">
       {/* Top Bar */}
-      <div className="h-11 shrink-0 border-b border-[#1a1a1a] flex items-center px-4 gap-4">
+      <div className="h-12 shrink-0 border-b border-[#1a1a1a] flex items-center px-4 gap-4">
         {/* Left */}
         <div className="flex items-center gap-3">
           <button
@@ -198,17 +292,60 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
             ←
           </button>
           <div className="w-px h-4 bg-[#1a1a1a]" />
-          <span className="font-terminal text-xs text-[#a1a1aa] truncate max-w-xs">{targetUrl}</span>
+          <span className="font-terminal text-xs text-[#a1a1aa] truncate max-w-[200px]">{targetUrl}</span>
         </div>
 
-        {/* Middle - Risk Score */}
-        <div className="flex-1 flex justify-center">
-          <div className="flex items-center gap-1">
-            <span className="font-terminal text-xs text-[#52525b]">RISK&nbsp;</span>
-            <span className="font-terminal text-sm font-semibold" style={{ color: riskColor }}>
-              {latestRisk}
+        {/* Center Stats Row */}
+        <div className="flex-1 flex justify-center items-center gap-6">
+          {/* Risk Score with mini gauge */}
+          <div className="flex items-center gap-2">
+            <div className="relative w-8 h-8">
+              <svg className="w-full h-full -rotate-90" viewBox="0 0 36 36">
+                <circle cx="18" cy="18" r="14" fill="none" stroke="#1a1a1a" strokeWidth="3" />
+                <circle
+                  cx="18" cy="18" r="14" fill="none"
+                  stroke={riskColor}
+                  strokeWidth="3"
+                  strokeLinecap="round"
+                  strokeDasharray={`${(latestRisk / 100) * 88} 88`}
+                  style={{ transition: 'all 0.5s ease-out' }}
+                />
+              </svg>
+              <div className="absolute inset-0 flex items-center justify-center">
+                <span className="font-terminal text-[9px] font-bold" style={{ color: riskColor }}>{latestRisk}</span>
+              </div>
+            </div>
+            <div className="font-terminal text-[9px] text-[#52525b]">RISK</div>
+          </div>
+
+          <div className="w-px h-4 bg-[#1a1a1a]" />
+
+          {/* Request counter */}
+          <div className="flex items-center gap-1.5">
+            <span className="font-terminal text-xs font-semibold text-[#60a5fa]">{totalRequests}</span>
+            <span className="font-terminal text-[9px] text-[#52525b]">REQS</span>
+          </div>
+
+          <div className="w-px h-4 bg-[#1a1a1a]" />
+
+          {/* Analyzer progress */}
+          <div className="flex items-center gap-1.5">
+            <span className="font-terminal text-xs font-semibold text-[#a78bfa]">
+              {completeAnalyzers}/{totalAnalyzers}
             </span>
-            <span className="font-terminal text-xs text-[#52525b]">/100</span>
+            <span className="font-terminal text-[9px] text-[#52525b]">AGENTS</span>
+          </div>
+
+          <div className="w-px h-4 bg-[#1a1a1a]" />
+
+          {/* Findings counter */}
+          <div className="flex items-center gap-1.5">
+            {severityCounts.critical > 0 && <span className="font-terminal text-[10px] text-red-400">{severityCounts.critical}C</span>}
+            {severityCounts.high > 0 && <span className="font-terminal text-[10px] text-orange-400">{severityCounts.high}H</span>}
+            {severityCounts.medium > 0 && <span className="font-terminal text-[10px] text-amber-400">{severityCounts.medium}M</span>}
+            {severityCounts.low > 0 && <span className="font-terminal text-[10px] text-blue-400">{severityCounts.low}L</span>}
+            {vulns.length === 0 && <span className="font-terminal text-[10px] text-[#52525b]">0</span>}
+            <span className="font-terminal text-[9px] text-[#52525b]">VULNS</span>
           </div>
         </div>
 
@@ -242,78 +379,40 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
 
       {/* Main Content */}
       <div className="flex-1 flex overflow-hidden">
-        {/* Left Sidebar */}
+        {/* Left Sidebar — Attack Surface + Recon Summary */}
         <div className="w-56 shrink-0 border-r border-[#1a1a1a] flex flex-col overflow-hidden">
-          {/* Agents Section */}
-          <div className="px-3 pt-3 pb-3 border-b border-[#1a1a1a]">
-            <div className="font-terminal text-[10px] text-[#a1a1aa] mb-2 tracking-widest">AGENTS</div>
-
-            {/* Recon */}
-            <div className="flex items-start gap-2 mb-2">
-              <div className={`w-1.5 h-1.5 rounded-full mt-1 shrink-0 ${isAgentActive('Recon') ? 'bg-green-500 pulse' : 'bg-[#27272a]'}`} />
-              <div>
-                <div className="font-terminal text-[10px] text-[#e4e4e7]">RECON</div>
-                <div className="font-terminal text-[10px] text-[#71717a] truncate w-40">
-                  {getLastThoughtForAgent('RECON')}
-                </div>
+          {/* Recon Summary Stats */}
+          {reconSummary && (
+            <div className="px-3 pt-3 pb-2 border-b border-[#1a1a1a]">
+              <div className="font-terminal text-[10px] text-[#a1a1aa] mb-2 tracking-widest">RECON SUMMARY</div>
+              <div className="grid grid-cols-3 gap-1">
+                {[
+                  { label: 'EP', value: reconSummary.endpoints, color: '#60a5fa' },
+                  { label: 'FORMS', value: reconSummary.forms, color: '#22c55e' },
+                  { label: 'API', value: reconSummary.apiRoutes, color: '#a78bfa' },
+                  { label: 'AUTH', value: reconSummary.authFlows, color: '#f59e0b' },
+                  { label: 'SUB', value: reconSummary.subdomains, color: '#f97316' },
+                  { label: 'COOK', value: reconSummary.cookies, color: '#ef4444' },
+                ].map(({ label, value, color }) => (
+                  <div key={label} className="text-center py-1 rounded bg-[#0e0e0e] border border-[#1a1a1a]">
+                    <div className="font-terminal text-sm font-bold" style={{ color }}>{value || 0}</div>
+                    <div className="font-terminal text-[7px] text-[#52525b]">{label}</div>
+                  </div>
+                ))}
               </div>
-            </div>
 
-            {/* Injection */}
-            <div className="flex items-start gap-2 mb-2">
-              <div className={`w-1.5 h-1.5 rounded-full mt-1 shrink-0 ${isAgentActive('Injection Analyzer') ? 'bg-green-500 pulse' : 'bg-[#27272a]'}`} />
-              <div>
-                <div className="font-terminal text-[10px] text-[#e4e4e7]">INJECTION</div>
-                <div className="font-terminal text-[10px] text-[#71717a] truncate w-40">
-                  {getLastThoughtForAgent('INJECTION')}
+              {/* Tech Stack */}
+              {reconSummary.techStack && Object.keys(reconSummary.techStack).length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-1">
+                  {Object.entries(reconSummary.techStack).slice(0, 6).map(([tech, version]) => (
+                    <span key={tech} className="font-terminal text-[8px] px-1.5 py-0.5 rounded bg-[#0e0e0e] border border-[#1a1a1a] text-[#71717a]">
+                      {tech}{version && version !== 'true' ? ` ${String(version).slice(0, 6)}` : ''}
+                    </span>
+                  ))}
                 </div>
-              </div>
+              )}
             </div>
-
-            {/* XSS */}
-            <div className="flex items-start gap-2 mb-2">
-              <div className={`w-1.5 h-1.5 rounded-full mt-1 shrink-0 ${isAgentActive('XSS Analyzer') ? 'bg-green-500 pulse' : 'bg-[#27272a]'}`} />
-              <div>
-                <div className="font-terminal text-[10px] text-[#e4e4e7]">XSS</div>
-                <div className="font-terminal text-[10px] text-[#71717a] truncate w-40">
-                  {getLastThoughtForAgent('XSS')}
-                </div>
-              </div>
-            </div>
-
-            {/* Auth */}
-            <div className="flex items-start gap-2 mb-2">
-              <div className={`w-1.5 h-1.5 rounded-full mt-1 shrink-0 ${isAgentActive('Auth Analyzer') ? 'bg-green-500 pulse' : 'bg-[#27272a]'}`} />
-              <div>
-                <div className="font-terminal text-[10px] text-[#e4e4e7]">AUTH</div>
-                <div className="font-terminal text-[10px] text-[#71717a] truncate w-40">
-                  {getLastThoughtForAgent('AUTH')}
-                </div>
-              </div>
-            </div>
-
-            {/* SSRF/IDOR */}
-            <div className="flex items-start gap-2 mb-2">
-              <div className={`w-1.5 h-1.5 rounded-full mt-1 shrink-0 ${isAgentActive('SSRF Analyzer') || isAgentActive('IDOR Analyzer') ? 'bg-green-500 pulse' : 'bg-[#27272a]'}`} />
-              <div>
-                <div className="font-terminal text-[10px] text-[#e4e4e7]">SSRF/IDOR</div>
-                <div className="font-terminal text-[10px] text-[#71717a] truncate w-40">
-                  {getLastThoughtForAgent('SSRF/IDOR')}
-                </div>
-              </div>
-            </div>
-
-            {/* Report */}
-            <div className="flex items-start gap-2 mb-2">
-              <div className={`w-1.5 h-1.5 rounded-full mt-1 shrink-0 ${isAgentActive('Report Agent') ? 'bg-green-500 pulse' : 'bg-[#27272a]'}`} />
-              <div>
-                <div className="font-terminal text-[10px] text-[#e4e4e7]">REPORT</div>
-                <div className="font-terminal text-[10px] text-[#71717a] truncate w-40">
-                  {getLastThoughtForAgent('REPORT')}
-                </div>
-              </div>
-            </div>
-          </div>
+          )}
 
           {/* Attack Surface */}
           <div className="px-3 pt-3 flex-1 overflow-y-auto">
@@ -351,8 +450,48 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
             )}
           </div>
 
+          {/* Security Posture Heatmap */}
+          {securityPosture && Object.keys(securityPosture).length > 0 && (
+            <div className="border-t border-[#1a1a1a] px-3 py-2 shrink-0 max-h-40 overflow-y-auto">
+              <div className="font-terminal text-[10px] text-[#a1a1aa] mb-1.5 tracking-widest">SECURITY HEADERS</div>
+              <div className="space-y-1">
+                {Object.entries(securityPosture).slice(0, 8).map(([path, headers]) => {
+                  const headerChecks = ['hsts', 'csp', 'xfo', 'xcto']
+                  const present = headerChecks.filter(h => headers[h]).length
+                  const grade = present === 4 ? 'A' : present === 3 ? 'B' : present === 2 ? 'C' : present === 1 ? 'D' : 'F'
+                  const gradeColor = present >= 3 ? '#22c55e' : present >= 2 ? '#f59e0b' : '#ef4444'
+                  return (
+                    <div key={path} className="flex items-center gap-1">
+                      <span className="font-terminal text-[8px] font-bold w-3" style={{ color: gradeColor }}>{grade}</span>
+                      <div className="flex gap-px">
+                        {headerChecks.map(h => (
+                          <div key={h} className={`w-2 h-2 rounded-sm ${headers[h] ? 'bg-green-500/60' : 'bg-red-500/40'}`}
+                            title={`${h.toUpperCase()}: ${headers[h] ? 'Present' : 'Missing'}`} />
+                        ))}
+                      </div>
+                      <span className="font-terminal text-[8px] text-[#52525b] truncate flex-1">{path}</span>
+                    </div>
+                  )
+                })}
+              </div>
+              {(() => {
+                const allEntries = Object.values(securityPosture)
+                const missingHsts = allEntries.filter(h => !h.hsts).length
+                const missingCsp = allEntries.filter(h => !h.csp).length
+                const total = allEntries.length
+                return (
+                  <div className="mt-1 font-terminal text-[8px] text-[#52525b]">
+                    {missingHsts > 0 && <span className="text-red-400/70">No HSTS: {missingHsts}/{total}</span>}
+                    {missingHsts > 0 && missingCsp > 0 && <span> · </span>}
+                    {missingCsp > 0 && <span className="text-red-400/70">No CSP: {missingCsp}/{total}</span>}
+                  </div>
+                )
+              })()}
+            </div>
+          )}
+
           {/* Sandbox Breach Status */}
-          <div className="border-t border-[#1a1a1a] px-3 py-3 shrink-0">
+          <div className="border-t border-[#1a1a1a] px-3 py-2 shrink-0">
             <div className="font-terminal text-[10px] text-[#a1a1aa] mb-1.5 tracking-widest">SANDBOX</div>
             {sandboxBreaches.length === 0 ? (
               <div className="font-terminal text-[9px] text-[#52525b]">awaiting breach...</div>
@@ -371,36 +510,32 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
           </div>
         </div>
 
-        {/* Center Panel - 8-bit Agent Arena */}
+        {/* Center Panel */}
         <div className="flex-1 flex flex-col border-r border-[#1a1a1a] bg-[#0a0a0a] overflow-hidden">
-          {/* Center Panel Header */}
+          {/* Center Panel Header — Tab Row */}
           <div className="h-8 shrink-0 bg-[#000000] border-b border-[#1a1a1a] flex items-center px-3 justify-between">
-            {/* Tab toggles */}
             <div className="flex items-center gap-1">
-              <button
-                onClick={() => setCenterView('arena')}
-                className={`font-terminal text-[9px] px-2 py-0.5 rounded transition-colors cursor-pointer ${
-                  centerView === 'arena'
-                    ? 'text-[#22c55e] bg-green-500/10 border border-green-500/20'
-                    : 'text-[#3f3f46] hover:text-[#71717a]'
-                }`}
-              >
-                AGENT ARENA
-              </button>
-              <button
-                onClick={() => setCenterView('feed')}
-                className={`font-terminal text-[9px] px-2 py-0.5 rounded transition-colors cursor-pointer flex items-center gap-1 ${
-                  centerView === 'feed'
-                    ? 'text-cyan-400 bg-cyan-500/10 border border-cyan-500/20'
-                    : 'text-[#3f3f46] hover:text-[#71717a]'
-                }`}
-              >
-                {hasScreenshots && <div className="w-1 h-1 rounded-full bg-cyan-400 animate-pulse" />}
-                BROWSER FEED
-              </button>
+              {([
+                { id: 'warroom' as CenterView, label: 'WAR ROOM', color: 'text-red-400 bg-red-500/10 border-red-500/20', dot: activeAnalyzers > 0 },
+                { id: 'arena' as CenterView, label: 'AGENT ARENA', color: 'text-[#22c55e] bg-green-500/10 border-green-500/20' },
+                { id: 'feed' as CenterView, label: 'BROWSER', color: 'text-cyan-400 bg-cyan-500/10 border-cyan-500/20', dot: hasScreenshots },
+                { id: 'network' as CenterView, label: 'NETWORK', color: 'text-amber-400 bg-amber-500/10 border-amber-500/20', dot: httpRequests.length > 0 },
+              ]).map(tab => (
+                <button
+                  key={tab.id}
+                  onClick={() => setCenterView(tab.id)}
+                  className={`font-terminal text-[9px] px-2 py-0.5 rounded transition-colors cursor-pointer flex items-center gap-1 ${
+                    centerView === tab.id
+                      ? `${tab.color} border`
+                      : 'text-[#3f3f46] hover:text-[#71717a]'
+                  }`}
+                >
+                  {tab.dot && <div className="w-1 h-1 rounded-full bg-current animate-pulse" />}
+                  {tab.label}
+                </button>
+              ))}
             </div>
 
-            {/* Right side indicators */}
             <div className="flex items-center gap-2">
               {isRunning && (
                 <div className="flex items-center gap-1">
@@ -421,7 +556,202 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
 
           <>
 
-          {/* Browser Feed — shown when screenshots are available and tab is active */}
+          {/* === WAR ROOM VIEW === */}
+          {centerView === 'warroom' && (
+            <div className="flex-1 overflow-y-auto p-3 space-y-3">
+              {/* Agent War Room Grid */}
+              <div>
+                <div className="font-terminal text-[10px] text-[#a1a1aa] mb-2 tracking-widest flex items-center gap-2">
+                  AGENT WAR ROOM
+                  <span className="text-[#52525b]">{activeAnalyzers} active · {completeAnalyzers} done</span>
+                </div>
+                <div className="space-y-1">
+                  {Object.entries(ANALYZER_CONFIG).map(([name, config]) => {
+                    const state = analyzerStates[name]
+                    if (!state) return null
+                    const progress = state.estimatedTests > 0
+                      ? Math.min(100, Math.round((state.testsRun / state.estimatedTests) * 100))
+                      : state.status === 'complete' ? 100 : 0
+
+                    return (
+                      <div key={name} className="flex items-center gap-2 px-2 py-1.5 rounded bg-[#0e0e0e] border border-[#1a1a1a]">
+                        {/* Status dot */}
+                        <div className={`w-2 h-2 rounded-full shrink-0 ${
+                          state.status === 'running' ? 'bg-green-500 pulse' :
+                          state.status === 'complete' ? 'bg-[#52525b]' :
+                          state.status === 'error' ? 'bg-red-500' :
+                          'bg-[#27272a]'
+                        }`} />
+
+                        {/* Agent name */}
+                        <span className="font-terminal text-[10px] w-24 truncate" style={{ color: config.color }}>
+                          {name}
+                        </span>
+
+                        {/* Progress bar */}
+                        <div className="flex-1 h-1.5 bg-[#1a1a1a] rounded-full overflow-hidden">
+                          <motion.div
+                            className="h-full rounded-full"
+                            style={{ backgroundColor: config.color }}
+                            initial={{ width: 0 }}
+                            animate={{ width: `${progress}%` }}
+                            transition={{ duration: 0.3 }}
+                          />
+                        </div>
+
+                        {/* Tests count */}
+                        <span className="font-terminal text-[9px] text-[#71717a] w-10 text-right">
+                          {state.testsRun > 0 ? state.testsRun : '-'}
+                        </span>
+
+                        {/* Vulns found */}
+                        <span className={`font-terminal text-[9px] w-6 text-right ${state.vulnsFound > 0 ? 'text-red-400 font-bold' : 'text-[#52525b]'}`}>
+                          {state.vulnsFound > 0 ? state.vulnsFound : '-'}
+                        </span>
+
+                        {/* Duration / Status */}
+                        <span className="font-terminal text-[8px] text-[#52525b] w-12 text-right">
+                          {state.status === 'complete' ? `${state.duration}s` :
+                           state.status === 'running' ? `${progress}%` :
+                           state.status === 'error' ? 'ERR' :
+                           'Queue'}
+                        </span>
+                      </div>
+                    )
+                  })}
+                </div>
+
+                {/* Column headers */}
+                <div className="flex items-center gap-2 px-2 mt-1">
+                  <div className="w-2" />
+                  <span className="font-terminal text-[7px] text-[#3f3f46] w-24">AGENT</span>
+                  <span className="font-terminal text-[7px] text-[#3f3f46] flex-1">PROGRESS</span>
+                  <span className="font-terminal text-[7px] text-[#3f3f46] w-10 text-right">TESTS</span>
+                  <span className="font-terminal text-[7px] text-[#3f3f46] w-6 text-right">VULNS</span>
+                  <span className="font-terminal text-[7px] text-[#3f3f46] w-12 text-right">TIME</span>
+                </div>
+              </div>
+
+              {/* Risk Score Breakdown */}
+              <div className="p-3 rounded bg-[#0e0e0e] border border-[#1a1a1a]">
+                <div className="font-terminal text-[10px] text-[#a1a1aa] mb-2 tracking-widest">RISK BREAKDOWN</div>
+
+                {/* Score bar */}
+                <div className="flex items-center gap-3 mb-2">
+                  <span className="font-terminal text-lg font-bold" style={{ color: riskColor }}>{latestRisk}</span>
+                  <div className="flex-1">
+                    <div className="h-2 bg-[#1a1a1a] rounded-full overflow-hidden flex">
+                      {riskBreakdown.critical.pts > 0 && (
+                        <div className="h-full bg-red-500" style={{ width: `${riskBreakdown.critical.pts}%` }} />
+                      )}
+                      {riskBreakdown.high.pts > 0 && (
+                        <div className="h-full bg-orange-500" style={{ width: `${riskBreakdown.high.pts}%` }} />
+                      )}
+                      {riskBreakdown.medium.pts > 0 && (
+                        <div className="h-full bg-amber-500" style={{ width: `${riskBreakdown.medium.pts}%` }} />
+                      )}
+                      {riskBreakdown.low.pts > 0 && (
+                        <div className="h-full bg-blue-500" style={{ width: `${riskBreakdown.low.pts}%` }} />
+                      )}
+                    </div>
+                  </div>
+                  <span className="font-terminal text-[9px] text-[#52525b]">/100</span>
+                </div>
+
+                {/* Breakdown rows */}
+                <div className="space-y-1">
+                  {[
+                    { label: 'Critical', count: riskBreakdown.critical.count, pts: riskBreakdown.critical.pts, color: '#ef4444', weight: 20 },
+                    { label: 'High', count: riskBreakdown.high.count, pts: riskBreakdown.high.pts, color: '#f97316', weight: 10 },
+                    { label: 'Medium', count: riskBreakdown.medium.count, pts: riskBreakdown.medium.pts, color: '#f59e0b', weight: 5 },
+                    { label: 'Low', count: riskBreakdown.low.count, pts: riskBreakdown.low.pts, color: '#60a5fa', weight: 2 },
+                  ].map(({ label, count, pts, color, weight }) => (
+                    <div key={label} className="flex items-center gap-2">
+                      <span className="font-terminal text-[9px] w-14" style={{ color }}>{label} ({count})</span>
+                      <div className="flex-1 h-1 bg-[#1a1a1a] rounded-full overflow-hidden">
+                        <div className="h-full rounded-full" style={{ backgroundColor: color, width: `${Math.min(100, pts)}%` }} />
+                      </div>
+                      <span className="font-terminal text-[8px] text-[#52525b] w-8 text-right">{pts}pt</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Claude Reasoning Feed */}
+              {claudeReasoning.length > 0 && (
+                <div>
+                  <div className="font-terminal text-[10px] text-[#a1a1aa] mb-2 tracking-widest">CLAUDE REASONING</div>
+                  <div className="space-y-1 max-h-48 overflow-y-auto">
+                    {claudeReasoning.slice(-10).map((r, i) => (
+                      <div key={i} className="px-2 py-1.5 rounded bg-[#0e0e0e] border border-[#1a1a1a] slide-up">
+                        <div className="flex items-center gap-1.5 mb-0.5">
+                          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                            r.phase === 'analyzing' ? 'bg-amber-500 animate-pulse' :
+                            r.phase === 'reasoning' ? 'bg-blue-500 animate-pulse' :
+                            'bg-green-500'
+                          }`} />
+                          <span className="font-terminal text-[9px]" style={{ color: ANALYZER_CONFIG[r.analyzer]?.color || '#a1a1aa' }}>
+                            {r.analyzer}
+                          </span>
+                          <span className="font-terminal text-[8px] text-[#52525b]">
+                            {r.phase === 'analyzing' ? 'analyzing...' : r.phase === 'reasoning' ? 'reasoning' : 'done'}
+                          </span>
+                        </div>
+                        <div className="font-terminal text-[9px] text-[#71717a] leading-relaxed pl-3">
+                          {r.message.length > 200 ? r.message.slice(0, 197) + '...' : r.message}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* === NETWORK WATERFALL VIEW === */}
+          {centerView === 'network' && (
+            <div className="flex-1 overflow-y-auto" ref={networkRef}>
+              <div className="p-3">
+                <div className="font-terminal text-[10px] text-[#a1a1aa] mb-2 tracking-widest">
+                  NETWORK ACTIVITY <span className="text-[#52525b]">{httpRequests.length} requests</span>
+                </div>
+                {httpRequests.length === 0 ? (
+                  <div className="font-terminal text-[10px] text-[#71717a] animate-pulse">waiting for HTTP activity...</div>
+                ) : (
+                  <div className="space-y-px">
+                    {httpRequests.slice(-100).map((req, i) => {
+                      const maxDur = 5000
+                      const barWidth = Math.min(100, (req.durationMs / maxDur) * 100)
+                      const isAnomaly = !!req.anomaly
+                      const statusColor = req.status < 300 ? '#22c55e' : req.status < 400 ? '#f59e0b' : req.status < 500 ? '#f97316' : '#ef4444'
+
+                      return (
+                        <div key={i} className={`flex items-center gap-1 px-2 py-0.5 rounded text-[9px] font-terminal ${isAnomaly ? 'bg-red-500/5 border border-red-500/20' : 'hover:bg-[#0e0e0e]'}`}>
+                          <span className={`w-8 ${req.method === 'POST' ? 'text-green-400' : req.method === 'GET' ? 'text-blue-400' : 'text-amber-400'}`}>
+                            {req.method}
+                          </span>
+                          <span className="text-[#71717a] truncate flex-1 max-w-[200px]">{req.endpoint}</span>
+                          <span style={{ color: statusColor }} className="w-6 text-right">{req.status}</span>
+                          <span className="text-[#52525b] w-10 text-right">{req.durationMs}ms</span>
+                          <div className="w-24 h-1 bg-[#1a1a1a] rounded-full overflow-hidden">
+                            <div
+                              className={`h-full rounded-full ${isAnomaly ? 'bg-red-500' : req.durationMs > 2000 ? 'bg-amber-500' : 'bg-green-500/50'}`}
+                              style={{ width: `${barWidth}%` }}
+                            />
+                          </div>
+                          {isAnomaly && (
+                            <span className="text-red-400 text-[8px] truncate max-w-[100px]">{req.anomaly}</span>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Browser Feed */}
           {centerView === 'feed' && (
             <BrowserFeed events={events} isRunning={isRunning} />
           )}
@@ -448,14 +778,13 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
               </div>
             ) : (
               <>
-                {/* Central Target Site - 8-bit Server/Globe */}
+                {/* Central Target Site */}
                 <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-0">
                   <motion.div
                     animate={{ scale: isRunning ? [1, 1.05, 1] : 1 }}
                     transition={{ repeat: Infinity, duration: 2 }}
                     className="relative w-20 h-20"
                   >
-                    {/* Server body */}
                     <div className="absolute inset-0 border-2 border-[#1a1a1a] bg-[#050505] rounded flex flex-col p-2 gap-1 overflow-hidden">
                       <div className="flex gap-1">
                         <div className={`w-1 h-1 bg-green-500 ${isRunning ? 'animate-pulse' : ''}`} />
@@ -472,13 +801,12 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
                         <div className="w-1 h-1 bg-blue-500/50" />
                       </div>
                     </div>
-                    {/* Glowing shield */}
                     <div className="absolute -inset-4 border border-cyan-500/10 rounded-full animate-reverse-spin" />
                     <div className="absolute -inset-2 border-2 border-cyan-500/5 rounded-full animate-spin-slow" />
                   </motion.div>
                 </div>
 
-                {/* Packet Animations (Framer Motion) */}
+                {/* Packet Animations */}
                 <AnimatePresence>
                   {(() => {
                     const latestMsg = agentMessages[agentMessages.length - 1]
@@ -508,11 +836,10 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
                 {/* Fixed agent positions in a circle */}
                 {(() => {
                   const agents = ['Recon', 'Injection', 'XSS', 'Auth', 'SSRF', 'Report']
-                  const centerX = 50 // percentage
-                  const centerY = 50 // percentage
-                  const radius = 35 // percentage
+                  const centerX = 50
+                  const centerY = 50
+                  const radius = 35
 
-                  // Get last message for each agent
                   const agentStates = agents.reduce((acc, agentName) => {
                     const messages = agentMessages.filter(m => m.from.includes(agentName))
                     const lastMsg = messages[messages.length - 1]
@@ -530,17 +857,13 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
                     const isActive = msg && agentMessages[agentMessages.length - 1]?.from === msg.from
                     const isThinking = msg && /beginning|analyzing|received/i.test(msg.message)
                     const isVuln = msg && /critical|high|confirmed/i.test(msg.message.toLowerCase())
-                    const isComplete = msg && /complete/i.test(msg.message)
+                    const agentIsComplete = msg && /complete/i.test(msg.message)
 
                     return (
                       <div
                         key={agentName}
                         className="absolute"
-                        style={{
-                          left: `${x}%`,
-                          top: `${y}%`,
-                          transform: 'translate(-50%, -50%)'
-                        }}
+                        style={{ left: `${x}%`, top: `${y}%`, transform: 'translate(-50%, -50%)' }}
                       >
                         {/* Vulnerability explosion effect */}
                         {isVuln && isActive && (
@@ -558,18 +881,6 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
                             ))}
                             <div className="relative w-8 h-8 flex items-center justify-center">
                               <span className="text-red-500 text-2xl animate-bounce">⚠</span>
-                            </div>
-                          </div>
-                        )}
-
-                        {/* Completion treasure */}
-                        {isComplete && !isVuln && isActive && (
-                          <div className="absolute -top-12 left-1/2 -translate-x-1/2 z-20">
-                            <div className="w-8 h-8 relative">
-                              <div className="absolute bottom-0 w-8 h-4 bg-amber-600 border-2 border-amber-800" />
-                              <div className="absolute top-0 w-8 h-4 bg-amber-500 border-2 border-amber-700" />
-                              <div className="absolute -top-1 left-1 w-1 h-1 bg-yellow-300 animate-ping" />
-                              <div className="absolute -top-1 right-1 w-1 h-1 bg-yellow-300 animate-ping" style={{ animationDelay: '0.2s' }} />
                             </div>
                           </div>
                         )}
@@ -609,18 +920,10 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
 
                         {/* 8-bit Robot Character */}
                         <motion.div
-                          animate={{
-                            y: [0, -2, 0],
-                          }}
-                          transition={{
-                            repeat: Infinity,
-                            duration: 2,
-                            ease: "easeInOut",
-                            delay: idx * 0.3
-                          }}
+                          animate={{ y: [0, -2, 0] }}
+                          transition={{ repeat: Infinity, duration: 2, ease: "easeInOut", delay: idx * 0.3 }}
                           className="relative"
                         >
-                          {/* Agent name tag */}
                           <div className="absolute -top-4 left-1/2 -translate-x-1/2 whitespace-nowrap">
                             <div className="font-terminal text-[8px] px-1.5 py-0.5 rounded" style={{
                               color: agentColor,
@@ -631,21 +934,13 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
                             </div>
                           </div>
 
-                          {/* 16x16 Robot sprite */}
                           <div className={`grid grid-cols-16 grid-rows-16 gap-[0.5px] w-16 h-16 transition-all ${isActive ? 'scale-110 brightness-125' : 'scale-100 opacity-60'}`}
                             style={{ imageRendering: 'pixelated' }}>
-                            {/* Antenna */}
                             <div className="col-start-8 col-span-2 row-start-1 row-span-2" style={{ backgroundColor: agentColor, opacity: 0.6 }} />
                             <div className="col-start-8 col-span-2 row-start-1" style={{ backgroundColor: agentColor }} />
-
-                            {/* Head */}
                             <div className="col-start-5 col-span-8 row-start-3 row-span-4" style={{ backgroundColor: agentColor, opacity: 0.9 }} />
-
-                            {/* Eyes */}
                             <div className="col-start-6 col-span-2 row-start-4 row-span-2 bg-black" />
                             <div className="col-start-11 col-span-2 row-start-4 row-span-2 bg-black" />
-
-                            {/* Eye glow/scan line for active */}
                             {isActive ? (
                               <>
                                 <div className="col-start-6 col-span-7 row-start-4 h-[1px] bg-cyan-400/50 animate-scan-y" />
@@ -653,32 +948,20 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
                                 <div className="col-start-11 row-start-5 bg-cyan-400 animate-pulse" />
                               </>
                             ) : (
-                              /* Idle blink */
                               <div className="col-start-6 col-span-7 row-start-4 h-[2px] bg-black animate-blink" style={{ animationDelay: `${idx * 1.5}s` }} />
                             )}
-
-                            {/* Body */}
                             <div className="col-start-4 col-span-10 row-start-7 row-span-5" style={{ backgroundColor: agentColor, opacity: 0.8 }} />
                             <div className="col-start-7 col-span-4 row-start-8 row-span-3 bg-[#131313]" />
-
-                            {/* Arms */}
                             <div className="col-start-2 col-span-2 row-start-8 row-span-4" style={{ backgroundColor: agentColor, opacity: 0.7 }} />
                             <div className="col-start-13 col-span-2 row-start-8 row-span-4" style={{ backgroundColor: agentColor, opacity: 0.7 }} />
-
-                            {/* Hands */}
                             <div className="col-start-2 col-span-2 row-start-12 row-span-2" style={{ backgroundColor: agentColor }} />
                             <div className="col-start-13 col-span-2 row-start-12 row-span-2" style={{ backgroundColor: agentColor }} />
-
-                            {/* Legs */}
                             <div className="col-start-5 col-span-3 row-start-12 row-span-4" style={{ backgroundColor: agentColor, opacity: 0.7 }} />
                             <div className="col-start-10 col-span-3 row-start-12 row-span-4" style={{ backgroundColor: agentColor, opacity: 0.7 }} />
-
-                            {/* Feet */}
                             <div className="col-start-4 col-span-4 row-start-15 row-span-2" style={{ backgroundColor: agentColor }} />
                             <div className="col-start-9 col-span-4 row-start-15 row-span-2" style={{ backgroundColor: agentColor }} />
                           </div>
 
-                          {/* Active indicator */}
                           {isActive && (
                             <div className="absolute -bottom-2 left-1/2 -translate-x-1/2">
                               <div className="flex justify-center gap-1">
@@ -697,8 +980,8 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
             )}
           </div>}
 
-          {/* Exploit Log */}
-          <div className="h-36 shrink-0 border-t border-[#1a1a1a] p-3 overflow-y-auto">
+          {/* Exploit Log — always visible at bottom */}
+          <div className="h-32 shrink-0 border-t border-[#1a1a1a] p-3 overflow-y-auto">
             <div className="font-terminal text-[10px] text-[#a1a1aa] mb-2 tracking-widest">EXPLOIT LOG</div>
             {exploits.length === 0 ? (
               <span className="font-terminal text-[10px] text-[#71717a]">no exploits attempted</span>

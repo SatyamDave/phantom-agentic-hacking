@@ -113,14 +113,42 @@ Be conservative — only report real findings with clear evidence. Do not guess.
     prompt = f"Analyze these {category} test results from a black-box pentest:\n\n{results_str}"
 
     try:
+        await emit_scan_event(scan_id, "claude_reasoning", {
+            "analyzer": category,
+            "phase": "analyzing",
+            "message": f"Claude analyzing {len(test_results)} {category} test results...",
+        }, time.time() * 1000)
+
         raw = await asyncio.to_thread(call_haiku, prompt, system)
+
+        # Stream the reasoning before the JSON
+        reasoning_text = raw.split("[")[0].strip() if "[" in raw else ""
+        if reasoning_text and len(reasoning_text) > 20:
+            await emit_scan_event(scan_id, "claude_reasoning", {
+                "analyzer": category,
+                "phase": "reasoning",
+                "message": reasoning_text[:500],
+            }, time.time() * 1000)
+
         # Extract JSON array from response
         match = re.search(r'\[.*\]', raw, re.DOTALL)
         if not match:
+            await emit_scan_event(scan_id, "claude_reasoning", {
+                "analyzer": category,
+                "phase": "complete",
+                "message": f"No vulnerabilities confirmed in {category} analysis.",
+            }, time.time() * 1000)
             return
         vulns = json.loads(match.group())
         if not isinstance(vulns, list):
             return
+
+        await emit_scan_event(scan_id, "claude_reasoning", {
+            "analyzer": category,
+            "phase": "complete",
+            "message": f"Claude confirmed {len(vulns)} {category} finding(s)." if vulns else f"No {category} vulnerabilities confirmed.",
+            "findingCount": len(vulns),
+        }, time.time() * 1000)
 
         for v in vulns:
             if not isinstance(v, dict):
@@ -171,6 +199,27 @@ async def run_scan(scan_id: str, target_url: str, email: str):
 
         # Phase 2: Reconnaissance
         attack_surface = await black_box_recon(target_url, scan_id, memory_context)
+
+        # Emit recon summary with full attack surface stats
+        await emit_scan_event(scan_id, "recon_summary", {
+            "endpoints": len(attack_surface.endpoints),
+            "forms": len(attack_surface.forms),
+            "authFlows": len(attack_surface.auth_flows),
+            "apiRoutes": len(attack_surface.api_routes),
+            "subdomains": len(attack_surface.subdomains),
+            "techStack": attack_surface.tech_stack,
+            "cookies": len(attack_surface.cookies),
+            "securityHeaders": {
+                path: {
+                    "hsts": "strict-transport-security" in {k.lower(): v for k, v in hdrs.items()},
+                    "csp": "content-security-policy" in {k.lower(): v for k, v in hdrs.items()},
+                    "xfo": "x-frame-options" in {k.lower(): v for k, v in hdrs.items()},
+                    "xcto": "x-content-type-options" in {k.lower(): v for k, v in hdrs.items()},
+                    "cors": "access-control-allow-origin" in {k.lower(): v for k, v in hdrs.items()},
+                }
+                for path, hdrs in list(attack_surface.endpoint_headers.items())[:20]
+            },
+        }, time.time() * 1000)
 
         if not attack_surface.endpoints:
             await emit_scan_event(scan_id, "agent_thought", {
@@ -280,24 +329,58 @@ async def run_scan(scan_id: str, target_url: str, email: str):
 async def _run_analyzer(name: str, fn, attack_surface, state, scan_id, target_url, email):
     """Wrapper that logs analyzer start/end and catches errors."""
     agent_name = f"{name} Analyzer"
+    start_ts = time.time()
+
+    # Calculate test count estimate based on analyzer type
+    ep_count = len(attack_surface.endpoints)
+    form_count = len(attack_surface.forms)
+    test_estimates = {
+        "Injection": form_count * 4 + len(attack_surface.api_routes) * 2 + form_count * 2,
+        "XSS": ep_count * 4 + form_count * 2 + 10,
+        "Auth": len(attack_surface.auth_flows) * 8 + len(attack_surface.auth_flows),
+        "SSRF": ep_count * 12,
+        "IDOR": ep_count * 4 + len(attack_surface.api_routes) * 2,
+        "Architecture": 1,
+    }
+    est_tests = max(test_estimates.get(name, ep_count), 1)
+
+    await emit_scan_event(scan_id, "analyzer_started", {
+        "analyzer": name,
+        "estimatedTests": est_tests,
+        "endpointCount": ep_count,
+    }, time.time() * 1000)
     await emit_scan_event(scan_id, "agent_thought", {
-        "thought": f"[{name}] Analysis started"
+        "thought": f"[{name}] Analysis started — testing {est_tests} attack vectors"
     }, time.time() * 1000)
     await _emit_agent_message(scan_id, agent_name, "Recon",
         f"Received attack surface. Beginning {name.lower()} analysis.", "request")
+
+    vulns_before = len(state.confirmed_vulns)
     try:
         await fn(attack_surface, state, scan_id, target_url, email)
-        vuln_count = len([v for v in state.confirmed_vulns
-                          if name.lower() in (v.get("vulnType", "") + v.get("cwe", "")).lower()
-                          or name.lower() in v.get("vulnType", "").lower()])
+        vulns_found = len(state.confirmed_vulns) - vulns_before
+        duration = round(time.time() - start_ts, 1)
+
+        await emit_scan_event(scan_id, "analyzer_complete", {
+            "analyzer": name,
+            "vulnsFound": vulns_found,
+            "duration": duration,
+        }, time.time() * 1000)
         await _emit_agent_message(scan_id, agent_name, "Report Agent",
-            f"{name} analysis complete. Found {vuln_count} issues.", "finding")
+            f"{name} analysis complete. Found {vulns_found} issues in {duration}s.", "finding")
         await emit_scan_event(scan_id, "agent_thought", {
-            "thought": f"[{name}] Analysis complete"
+            "thought": f"[{name}] Analysis complete — {vulns_found} findings in {duration}s"
         }, time.time() * 1000)
     except Exception as e:
         print(f"[{name}-error] {e}")
         traceback.print_exc()
+        duration = round(time.time() - start_ts, 1)
+        await emit_scan_event(scan_id, "analyzer_complete", {
+            "analyzer": name,
+            "vulnsFound": 0,
+            "duration": duration,
+            "error": str(e)[:100],
+        }, time.time() * 1000)
         await emit_scan_event(scan_id, "agent_thought", {
             "thought": f"[{name}] Analysis error: {str(e)[:100]}"
         }, time.time() * 1000)
@@ -310,6 +393,18 @@ async def _emit_attempt(scan_id: str, endpoint: str, method: str, vuln_type: str
         "method": method,
         "vulnType": vuln_type,
         "payload": str(payload)[:200],
+    }, time.time() * 1000)
+
+
+async def _emit_http_request(scan_id: str, method: str, endpoint: str, status: int, duration_ms: float, analyzer: str, anomaly: str = ""):
+    """Emit an HTTP request event for the network waterfall."""
+    await emit_scan_event(scan_id, "http_request", {
+        "method": method,
+        "endpoint": endpoint,
+        "status": status,
+        "durationMs": round(duration_ms),
+        "analyzer": analyzer,
+        "anomaly": anomaly,
     }, time.time() * 1000)
 
 
@@ -330,6 +425,7 @@ async def _analyze_injection(attack_surface: AttackSurface, state: ScanState, sc
     ]
 
     test_results = []  # Collect for Claude analysis
+    tests_run = 0
 
     async with httpx.AsyncClient(follow_redirects=True, timeout=12,
                                   headers={"User-Agent": "Mozilla/5.0 Phantom/1.0"}) as client:
@@ -355,8 +451,24 @@ async def _analyze_injection(attack_surface: AttackSurface, state: ScanState, sc
                     form_data[fname] = payload
 
                 try:
+                    t_start = time.time()
                     resp = await client.post(full_url, data=form_data, timeout=10)
+                    t_dur = (time.time() - t_start) * 1000
                     body = resp.text.lower()
+
+                    anomaly = ""
+                    if any(ind in body for ind in sql_indicators):
+                        anomaly = "SQL error in response"
+                    elif resp.status_code >= 500:
+                        anomaly = f"Server error {resp.status_code}"
+                    await _emit_http_request(scan_id, "POST", action, resp.status_code, t_dur, "Injection", anomaly)
+                    tests_run += 1
+                    if tests_run % 5 == 0:
+                        await emit_scan_event(scan_id, "analyzer_progress", {
+                            "analyzer": "Injection",
+                            "testsRun": tests_run,
+                            "vulnsFound": len(state.confirmed_vulns),
+                        }, time.time() * 1000)
 
                     test_results.append({
                         "endpoint": action, "method": "POST", "payload": payload,
@@ -446,6 +558,8 @@ async def _analyze_injection(attack_surface: AttackSurface, state: ScanState, sc
                     inject_size = len(inject_resp.text)
 
                     time_diff = inject_time - baseline_time
+                    anomaly = f"Timing anomaly: {time_diff:.1f}s delay" if time_diff > 2.0 else ""
+                    await _emit_http_request(scan_id, "POST", action, inject_resp.status_code, inject_time * 1000, "Injection", anomaly)
                     size_diff_pct = abs(inject_size - baseline_size) / max(baseline_size, 1) * 100
 
                     test_results.append({
@@ -524,6 +638,7 @@ async def _analyze_xss(attack_surface: AttackSurface, state: ScanState, scan_id:
     ]
 
     test_results = []
+    xss_tests_run = 0
 
     async with httpx.AsyncClient(follow_redirects=True, timeout=12,
                                   headers={"User-Agent": "Mozilla/5.0 Phantom/1.0"}) as client:
@@ -540,8 +655,20 @@ async def _analyze_xss(attack_surface: AttackSurface, state: ScanState, scan_id:
             for payload in payloads:
                 await _emit_attempt(scan_id, path, "GET", "XSS", payload)
                 try:
+                    t_start = time.time()
                     resp = await client.get(full_url, params={"q": payload, "search": payload, "query": payload}, timeout=10)
+                    t_dur = (time.time() - t_start) * 1000
                     ct = resp.headers.get("content-type", "")
+
+                    anomaly = "Payload reflected!" if payload in resp.text and "text/html" in ct else ""
+                    await _emit_http_request(scan_id, "GET", path, resp.status_code, t_dur, "XSS", anomaly)
+                    xss_tests_run += 1
+                    if xss_tests_run % 5 == 0:
+                        await emit_scan_event(scan_id, "analyzer_progress", {
+                            "analyzer": "XSS",
+                            "testsRun": xss_tests_run,
+                            "vulnsFound": len(state.confirmed_vulns),
+                        }, time.time() * 1000)
 
                     test_results.append({
                         "endpoint": path, "method": "GET", "payload": payload,
@@ -667,7 +794,9 @@ async def _analyze_auth(attack_surface: AttackSurface, state: ScanState, scan_id
                         lambda: client.post(full_url, data=creds, timeout=10),
                         lambda: client.post(full_url, json=creds, timeout=10),
                     ]:
+                        t_start = time.time()
                         resp = await content_fn()
+                        t_dur = (time.time() - t_start) * 1000
                         try:
                             resp_data = resp.json()
                         except Exception:
@@ -681,6 +810,10 @@ async def _analyze_auth(attack_surface: AttackSurface, state: ScanState, scan_id
                             "has_token": bool(resp_data.get("token") or resp_data.get("access_token")),
                             "redirect": resp.headers.get("location", ""),
                         })
+
+                        has_token = bool(resp_data.get("token") or resp_data.get("access_token"))
+                        anomaly = "Auth token returned!" if has_token else ""
+                        await _emit_http_request(scan_id, "POST", endpoint, resp.status_code, t_dur, "Auth", anomaly)
 
                         # Look for success indicators
                         success = False

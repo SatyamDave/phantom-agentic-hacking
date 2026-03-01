@@ -14,7 +14,13 @@ export const emitScanEvent = mutation({
       v.literal("agent_thought"),
       v.literal("risk_score_update"),
       v.literal("scan_complete"),
-      v.literal("agent_message")
+      v.literal("agent_message"),
+      v.literal("analyzer_started"),
+      v.literal("analyzer_progress"),
+      v.literal("analyzer_complete"),
+      v.literal("recon_summary"),
+      v.literal("http_request"),
+      v.literal("claude_reasoning")
     ),
     payload: v.any(),
     timestamp: v.number(),

@@ -53,54 +53,60 @@ class CSPBypassAnalyzer(BaseAnalyzer):
                 "directives": directives,
             })
 
-            weaknesses = []
+            # Only flag actively dangerous CSP directives, not missing optional ones.
+            # Missing object-src, base-uri, form-action are defense-in-depth recommendations,
+            # not exploitable vulnerabilities on their own.
+            dangerous_weaknesses = []
+            informational_weaknesses = []
 
-            # Check for unsafe directives
+            # Actually dangerous: allows execution of attacker-controlled scripts
             if "'unsafe-inline'" in policy:
-                weaknesses.append("unsafe-inline allows inline scripts — XSS possible")
+                script_src = directives.get("script-src", directives.get("default-src", []))
+                # unsafe-inline with nonce/hash is neutralized in CSP3
+                if not any(v.startswith("'nonce-") or v.startswith("'sha") for v in script_src):
+                    dangerous_weaknesses.append("unsafe-inline in script-src without nonce/hash — XSS possible")
             if "'unsafe-eval'" in policy:
-                weaknesses.append("unsafe-eval allows eval() — code injection possible")
+                dangerous_weaknesses.append("unsafe-eval allows eval() — code injection possible")
             if "data:" in directives.get("script-src", []):
-                weaknesses.append("data: in script-src allows script injection via data URIs")
-            if "data:" in directives.get("default-src", []):
-                weaknesses.append("data: in default-src — broad attack surface")
+                dangerous_weaknesses.append("data: in script-src allows script injection via data URIs")
 
-            # Wildcard sources
-            for directive_name in ["script-src", "default-src", "object-src"]:
+            # Wildcard in script-src is dangerous
+            for directive_name in ["script-src", "default-src"]:
                 values = directives.get(directive_name, [])
                 if "*" in values:
-                    weaknesses.append(f"Wildcard (*) in {directive_name} — any domain can serve scripts")
-                # Check for broad wildcards like *.googleapis.com
-                for val in values:
+                    dangerous_weaknesses.append(f"Wildcard (*) in {directive_name} — any domain can serve scripts")
+
+            # Missing script-src AND default-src is actually dangerous
+            if "script-src" not in directives and "default-src" not in directives:
+                dangerous_weaknesses.append("No script-src or default-src — scripts unrestricted")
+
+            # Informational only — defense-in-depth recommendations
+            if "object-src" not in directives:
+                informational_weaknesses.append("No object-src directive")
+            if "base-uri" not in directives:
+                informational_weaknesses.append("No base-uri directive")
+            if "form-action" not in directives:
+                informational_weaknesses.append("No form-action directive")
+            for directive_name in ["script-src", "default-src"]:
+                for val in directives.get(directive_name, []):
                     if val.startswith("*.") and any(cdn in val for cdn in
                         ["googleapis", "cloudflare", "jsdelivr", "unpkg", "cdnjs"]):
-                        weaknesses.append(f"{val} in {directive_name} — CDN can serve attacker-controlled scripts")
-
-            # Missing directives
-            if "script-src" not in directives and "default-src" not in directives:
-                weaknesses.append("No script-src or default-src — scripts unrestricted")
-            if "object-src" not in directives:
-                weaknesses.append("No object-src — Flash/Java plugin exploits possible")
-            if "base-uri" not in directives:
-                weaknesses.append("No base-uri — base tag injection can redirect scripts")
-            if "form-action" not in directives:
-                weaknesses.append("No form-action — forms can submit to any domain")
-
-            # Report-only mode
+                        informational_weaknesses.append(f"CDN wildcard {val} in {directive_name}")
             if is_report_only:
-                weaknesses.append("CSP is in report-only mode — NOT enforced")
+                informational_weaknesses.append("CSP is in report-only mode — NOT enforced")
 
-            if weaknesses:
-                severity = "medium"
-                if any("unsafe-inline" in w or "unsafe-eval" in w or "Wildcard" in w for w in weaknesses):
-                    severity = "high" if not is_report_only else "medium"
-                if is_report_only:
-                    severity = "medium"
+            # Only create direct findings for actually dangerous weaknesses
+            if dangerous_weaknesses:
+                severity = "high" if not is_report_only else "medium"
+
+                all_notes = dangerous_weaknesses[:]
+                if informational_weaknesses:
+                    all_notes.append(f"Also: {'; '.join(informational_weaknesses[:3])}")
 
                 await self.add_finding(state,
                     "Weak Content Security Policy", severity,
                     "/", "GET", f"CSP: {policy[:200]}",
-                    f"CSP weaknesses found: {'; '.join(weaknesses[:5])}",
+                    f"CSP weaknesses: {'; '.join(all_notes[:5])}",
                     "CWE-16", email)
 
             await self.claude_analyze(scan_id, test_results, state, email)

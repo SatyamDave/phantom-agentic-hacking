@@ -1,10 +1,15 @@
 import os
 import base64
 import json as _json
+import socket
 import time
+from ipaddress import ip_address, ip_network
+from urllib.parse import urlparse
+
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 from routes.scans import router as scans_router
 from routes.reports import router as reports_router
@@ -14,13 +19,76 @@ load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))
 
 app = FastAPI(title="Parallel API", version="0.1.0")
 
+# --- CORS: use explicit origins from env, fall back to permissive for local dev ---
+_allowed_origins = os.getenv("ALLOWED_ORIGINS", "*").split(",")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=[o.strip() for o in _allowed_origins],
+    allow_credentials=bool(os.getenv("ALLOWED_ORIGINS")),  # only with explicit origins
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# --- Optional API key auth ---
+_api_key = os.getenv("PHANTOM_API_KEY", "")
+
+
+@app.middleware("http")
+async def check_api_key(request: Request, call_next):
+    if _api_key and request.url.path not in ("/health", "/docs", "/openapi.json"):
+        provided = request.headers.get("X-API-Key", "")
+        if provided != _api_key:
+            return HTTPException(status_code=401, detail="Invalid or missing API key")
+    return await call_next(request)
+
+
+# --- SSRF protection ---
+_BLOCKED_NETWORKS = [
+    ip_network("10.0.0.0/8"),
+    ip_network("172.16.0.0/12"),
+    ip_network("192.168.0.0/16"),
+    ip_network("127.0.0.0/8"),
+    ip_network("169.254.0.0/16"),  # AWS metadata etc.
+    ip_network("0.0.0.0/8"),
+    ip_network("::1/128"),
+    ip_network("fc00::/7"),
+    ip_network("fe80::/10"),
+]
+
+
+def validate_url_not_internal(url: str) -> str:
+    """Validate that a URL does not point to internal/private networks.
+
+    Returns the validated URL or raises ValueError.
+    """
+    parsed = urlparse(url)
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError("No hostname in URL")
+
+    # Block common dangerous schemes
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Scheme '{parsed.scheme}' not allowed")
+
+    # Resolve hostname to IP and check against blocklist
+    try:
+        addr = ip_address(hostname)
+        if any(addr in net for net in _BLOCKED_NETWORKS):
+            raise ValueError(f"Access to internal address {hostname} is blocked")
+    except ValueError as e:
+        if "blocked" in str(e):
+            raise
+        # It's a hostname, not an IP — resolve it
+        try:
+            resolved = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
+            for family, _, _, _, sockaddr in resolved:
+                addr = ip_address(sockaddr[0])
+                if any(addr in net for net in _BLOCKED_NETWORKS):
+                    raise ValueError(f"Hostname {hostname} resolves to blocked address {addr}")
+        except socket.gaierror:
+            pass  # DNS resolution failed — allow, httpx will handle the error
+
+    return url
 
 # Pentesting routes (existing)
 app.include_router(scans_router, prefix="/scans", tags=["scans"])
@@ -35,15 +103,22 @@ async def health():
     return {"status": "ok", "service": "parallel"}
 
 
+class ReplayRequest(BaseModel):
+    targetUrl: str
+    endpoint: str = "/"
+    method: str = "GET"
+    payload: str = ""
+
+
 @app.post("/poc/replay")
-async def poc_replay(body: dict):
+async def poc_replay(body: ReplayRequest):
     """Replay the exact exploit payload against the real scanned target."""
     import httpx
 
-    target_url = (body.get("targetUrl") or "").rstrip("/")
-    endpoint   = body.get("endpoint") or "/"
-    method     = (body.get("method") or "GET").upper()
-    payload    = body.get("payload") or ""
+    target_url = body.targetUrl.rstrip("/")
+    endpoint   = body.endpoint
+    method     = body.method.upper()
+    payload    = body.payload
 
     result: dict = {"success": False}
     t0 = time.time()
@@ -61,13 +136,22 @@ async def poc_replay(body: dict):
     }
 
     try:
+        # If endpoint is already a full URL, use it directly
+        if endpoint.startswith("http://") or endpoint.startswith("https://"):
+            base_url = endpoint
+        else:
+            base_url = target_url + endpoint
+
+        # SSRF protection — block requests to internal networks
+        try:
+            validate_url_not_internal(base_url)
+        except ValueError as e:
+            result["error"] = f"URL blocked: {e}"
+            result["durationMs"] = int((time.time() - t0) * 1000)
+            return result
+
         async with httpx.AsyncClient(timeout=10, follow_redirects=True,
                                      verify=False, headers=BROWSER_HEADERS) as client:
-            # If endpoint is already a full URL, use it directly
-            if endpoint.startswith("http://") or endpoint.startswith("https://"):
-                base_url = endpoint
-            else:
-                base_url = target_url + endpoint
 
             if method == "GET":
                 # If payload looks like query params, append to URL
@@ -117,7 +201,8 @@ async def poc_replay(body: dict):
                     result["replayedWith"]    = "headless"
 
     except Exception as e:
-        result["error"] = str(e)
+        result["error"] = "Request failed. Check server logs for details."
+        print(f"[poc-replay] Error: {e}", flush=True)
 
     result["durationMs"] = int((time.time() - t0) * 1000)
     return result
@@ -163,12 +248,16 @@ async def _playwright_replay(url: str, method: str, payload: str) -> dict | None
         return None
 
 
+class SandboxReplayRequest(BaseModel):
+    category: str
+
+
 @app.post("/sandbox/replay")
-async def sandbox_replay(body: dict):
+async def sandbox_replay(body: SandboxReplayRequest):
     """Fire a real exploit against the local sandbox and return the raw HTTP exchange."""
     import httpx
 
-    category = body.get("category", "")
+    category = body.category
 
     def _host(svc: str, default: str) -> str:
         return os.getenv(f"SANDBOX_HOST_{svc.upper()}", default)
@@ -261,7 +350,8 @@ async def sandbox_replay(body: dict):
                 result["error"] = f"Unknown category: {category}"
 
     except Exception as e:
-        result["error"] = str(e)
+        result["error"] = "Sandbox replay failed. Check server logs for details."
+        print(f"[sandbox-replay] Error: {e}", flush=True)
 
     result["durationMs"] = int((time.time() - t0) * 1000)
     return result

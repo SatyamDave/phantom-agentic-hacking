@@ -86,24 +86,27 @@ class SessionSecurityAnalyzer(BaseAnalyzer):
                     "samples": list(session_ids)[:3],
                 })
 
-                if min_len < 16:
+                # Only flag truly short session IDs (< 8 chars is genuinely weak)
+                if min_len < 8:
                     await self.add_finding(state,
                         "Weak Session ID", "medium",
                         "/", "GET", "Short session identifiers",
-                        f"Session IDs have low entropy (min length: {min_len} chars) — predictable sessions",
+                        f"Session IDs are very short (min length: {min_len} chars) — may be predictable",
                         "CWE-330", email)
 
-                # Check for sequential/predictable patterns
+                # Check for sequential/predictable patterns — require at least 4 samples
+                # and all must be purely numeric (UUIDs with hex chars won't match)
                 sorted_ids = sorted(session_ids)
-                if len(sorted_ids) >= 2:
+                if len(sorted_ids) >= 4:
                     try:
                         nums = [int(sid) for sid in sorted_ids]
                         diffs = [nums[i+1] - nums[i] for i in range(len(nums)-1)]
-                        if all(d == diffs[0] for d in diffs) and diffs[0] > 0:
+                        if all(d == diffs[0] for d in diffs) and 0 < diffs[0] <= 10:
                             await self.add_finding(state,
                                 "Sequential Session IDs", "high",
                                 "/", "GET", "Sequential session identifiers",
-                                f"Session IDs are sequential (diff: {diffs[0]}) — trivially predictable",
+                                f"Session IDs are sequential integers (diff: {diffs[0]}, "
+                                f"samples: {len(sorted_ids)}) — trivially predictable",
                                 "CWE-330", email)
                     except (ValueError, TypeError):
                         pass
