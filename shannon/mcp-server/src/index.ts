@@ -1,0 +1,42 @@
+// YC Hackathon "Phantom" - Built by Udaya, Satyam, Varun
+
+/**
+ * Phantom Helper MCP Server
+ *
+ * In-process MCP server providing save_deliverable and generate_totp tools
+ * for Phantom penetration testing agents.
+ *
+ * Replaces bash script invocations with native tool access.
+ *
+ * Uses factory pattern to create tools with targetDir captured in closure,
+ * ensuring thread-safety when multiple workflows run in parallel.
+ */
+
+import { createSdkMcpServer } from '@anthropic-ai/claude-agent-sdk';
+import { createSaveDeliverableTool } from './tools/save-deliverable.js';
+import { generateTotpTool } from './tools/generate-totp.js';
+
+/**
+ * Create Phantom Helper MCP Server with target directory context
+ *
+ * Each workflow should create its own MCP server instance with its targetDir.
+ * The save_deliverable tool captures targetDir in a closure, preventing race
+ * conditions when multiple workflows run in parallel.
+ */
+export function createPhantomHelperServer(targetDir: string): ReturnType<typeof createSdkMcpServer> {
+  // Create save_deliverable tool with targetDir in closure (no global variable)
+  const saveDeliverableTool = createSaveDeliverableTool(targetDir);
+
+  return createSdkMcpServer({
+    name: 'phantom-helper',
+    version: '1.0.0',
+    tools: [saveDeliverableTool, generateTotpTool],
+  });
+}
+
+// Export factory for direct usage if needed
+export { createSaveDeliverableTool } from './tools/save-deliverable.js';
+export { generateTotpTool } from './tools/generate-totp.js';
+
+// Export types for external use
+export * from './types/index.js';
