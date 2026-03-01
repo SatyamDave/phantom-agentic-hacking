@@ -260,6 +260,48 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
       .map((e: ScanEvent) => ({ type: e.type, ...e.payload, timestamp: e.timestamp }))
   }, [events])
 
+  // === Agentic v2: ReAct loop events ===
+  const reactEvents = useMemo(() => {
+    return events
+      .filter((e: ScanEvent) => ['react_thought', 'react_action', 'react_observation', 'react_escalation'].includes(e.type))
+      .map((e: ScanEvent) => ({ type: e.type, ...e.payload, timestamp: e.timestamp }))
+  }, [events])
+
+  // === Agentic v2: Iterative deepening events ===
+  const deepenEvents = useMemo(() => {
+    return events
+      .filter((e: ScanEvent) => ['deepen_started', 'deepen_target', 'deepen_result'].includes(e.type))
+      .map((e: ScanEvent) => ({ type: e.type, ...e.payload, timestamp: e.timestamp }))
+  }, [events])
+
+  // === Agentic v2: Adversarial critique events ===
+  const adversarialEvents = useMemo(() => {
+    return events
+      .filter((e: ScanEvent) => ['adversarial_challenge', 'adversarial_verdict'].includes(e.type))
+      .map((e: ScanEvent) => ({ type: e.type, ...e.payload, timestamp: e.timestamp }))
+  }, [events])
+
+  // === Agentic v2: Scope expansion events ===
+  const scopeEvents = useMemo(() => {
+    return events
+      .filter((e: ScanEvent) => e.type === 'scope_expansion')
+      .map((e: ScanEvent) => ({ ...e.payload, timestamp: e.timestamp }))
+  }, [events])
+
+  // === Agentic v2: Task delegation events ===
+  const taskDelegations = useMemo(() => {
+    return events
+      .filter((e: ScanEvent) => e.type === 'task_delegated')
+      .map((e: ScanEvent) => ({ ...e.payload, timestamp: e.timestamp }))
+  }, [events])
+
+  // === Agentic v2: Technique memory events ===
+  const techniqueEvents = useMemo(() => {
+    return events
+      .filter((e: ScanEvent) => ['technique_recalled', 'technique_learned'].includes(e.type))
+      .map((e: ScanEvent) => ({ type: e.type, ...e.payload, timestamp: e.timestamp }))
+  }, [events])
+
   // === NEW: Security posture from recon_summary ===
   const securityPosture = useMemo(() => {
     if (!reconSummary?.securityHeaders) return null
@@ -979,15 +1021,84 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
                       messageType: 'intel',
                       timestamp: ie.timestamp,
                     })),
+                    // ReAct loop events
+                    ...reactEvents.map(r => ({
+                      type: 'react' as const,
+                      agent: r.analyzer || 'ReAct',
+                      text: r.type === 'react_thought' ? `[Turn ${r.turn}] ${r.reasoning || ''}`
+                        : r.type === 'react_action' ? `${r.action} ${r.method || ''} ${r.path || ''}`
+                        : r.type === 'react_escalation' ? `ESCALATE: ${r.technique} → ${r.target}`
+                        : `Observed: ${(r.observation || '').slice(0, 100)}`,
+                      messageType: r.type === 'react_escalation' ? 'escalation' : 'react',
+                      timestamp: r.timestamp,
+                    })),
+                    // Adversarial critique events
+                    ...adversarialEvents.map(a => ({
+                      type: 'adversarial' as const,
+                      agent: 'Critic',
+                      text: a.type === 'adversarial_challenge'
+                        ? `${a.verdict} [${a.confidence}%]: ${a.vuln_type} — ${(a.reasoning || '').slice(0, 80)}`
+                        : `Review complete: ${a.rejected} rejected, ${a.downgraded} downgraded, ${a.remaining} confirmed`,
+                      messageType: a.verdict === 'REJECT' ? 'reject' : a.verdict === 'DOWNGRADE' ? 'downgrade' : 'confirm',
+                      timestamp: a.timestamp,
+                    })),
+                    // Scope expansion events
+                    ...scopeEvents.map(s => ({
+                      type: 'scope' as const,
+                      agent: 'Scope',
+                      text: `Discovered: ${s.path} (HTTP ${s.status}, ${s.size || 0}b)`,
+                      messageType: 'scope',
+                      timestamp: s.timestamp,
+                    })),
+                    // Iterative deepening events
+                    ...deepenEvents.map(d => ({
+                      type: 'deepen' as const,
+                      agent: 'Deepen',
+                      text: d.type === 'deepen_target' ? `Investigating ${d.endpoint}: ${(d.reason || '').slice(0, 80)}`
+                        : d.type === 'deepen_result' ? `Deepening found ${d.new_vulns} new vulns at ${d.endpoint}`
+                        : `Iterative deepening started (${d.vuln_count} vulns, ${d.evidence_categories} categories)`,
+                      messageType: d.new_vulns > 0 ? 'finding' : 'deepen',
+                      timestamp: d.timestamp,
+                    })),
+                    // Task delegation events
+                    ...taskDelegations.map(t => ({
+                      type: 'delegation' as const,
+                      agent: t.from || 'Agent',
+                      text: `Delegated to ${t.to}: ${(t.task || '').slice(0, 80)}`,
+                      messageType: 'delegation',
+                      timestamp: t.timestamp,
+                    })),
+                    // Technique memory events
+                    ...techniqueEvents.map(t => ({
+                      type: 'technique' as const,
+                      agent: t.analyzer || 'Memory',
+                      text: t.type === 'technique_recalled'
+                        ? `Recalled techniques: ${(t.techniques || '').slice(0, 80)}`
+                        : `Learned ${t.successful_count} effective, ${t.failed_count} ineffective techniques`,
+                      messageType: 'technique',
+                      timestamp: t.timestamp,
+                    })),
                   ].sort((a, b) => a.timestamp - b.timestamp)
 
                   return allActivity.slice(-80).map((item, i) => {
-                    const agentColor = item.type === 'intel' ? '#c084fc' : item.type === 'waf' ? '#fb923c' : getAgentColor(item.agent)
+                    const agentColor = item.type === 'intel' ? '#c084fc'
+                      : item.type === 'waf' ? '#fb923c'
+                      : item.type === 'react' ? '#38bdf8'
+                      : item.type === 'adversarial' ? '#f472b6'
+                      : item.type === 'scope' ? '#34d399'
+                      : item.type === 'deepen' ? '#818cf8'
+                      : item.type === 'delegation' ? '#fbbf24'
+                      : item.type === 'technique' ? '#a78bfa'
+                      : getAgentColor(item.agent)
                     const isVuln = /critical|high|confirmed|vulnerable/i.test(item.text)
                     const isError = /error|fail|exception/i.test(item.text)
                     const isSuccess = /complete|success|done|finished/i.test(item.text)
                     const isIntel = item.type === 'intel'
                     const isWaf = item.type === 'waf'
+                    const isReact = item.type === 'react'
+                    const isAdversarial = item.type === 'adversarial'
+                    const isScope = item.type === 'scope'
+                    const isDeepen = item.type === 'deepen'
 
                     return (
                       <motion.div
@@ -996,6 +1107,10 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
                         animate={{ opacity: 1, x: 0 }}
                         transition={{ duration: 0.15 }}
                         className={`flex items-start gap-2 px-2 py-1.5 rounded ${
+                          isReact ? 'bg-sky-500/5 border border-sky-500/15' :
+                          isAdversarial ? 'bg-pink-500/5 border border-pink-500/15' :
+                          isScope ? 'bg-emerald-500/5 border border-emerald-500/15' :
+                          isDeepen ? 'bg-indigo-500/5 border border-indigo-500/15' :
                           isIntel ? 'bg-purple-500/5 border border-purple-500/20' :
                           isWaf ? 'bg-orange-500/5 border border-orange-500/15' :
                           isVuln ? 'bg-red-500/5 border border-red-500/20' :
@@ -1014,6 +1129,12 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
 
                         {/* Type badge */}
                         <span className={`font-terminal text-[7px] px-1 py-px rounded shrink-0 ${
+                          item.type === 'react' ? 'bg-sky-500/10 text-sky-400' :
+                          item.type === 'adversarial' ? 'bg-pink-500/10 text-pink-400' :
+                          item.type === 'scope' ? 'bg-emerald-500/10 text-emerald-400' :
+                          item.type === 'deepen' ? 'bg-indigo-500/10 text-indigo-400' :
+                          item.type === 'delegation' ? 'bg-yellow-500/10 text-yellow-400' :
+                          item.type === 'technique' ? 'bg-violet-500/10 text-violet-400' :
                           item.type === 'intel' ? 'bg-purple-500/10 text-purple-400' :
                           item.type === 'waf' ? 'bg-orange-500/10 text-orange-400' :
                           item.type === 'reasoning' ? 'bg-blue-500/10 text-blue-400' :
@@ -1021,7 +1142,13 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
                           item.messageType === 'response' ? 'bg-green-500/10 text-green-400' :
                           'bg-[#1a1a1a] text-[#52525b]'
                         }`}>
-                          {item.type === 'intel' ? 'INTEL' :
+                          {item.type === 'react' ? 'REACT' :
+                           item.type === 'adversarial' ? 'CRITIC' :
+                           item.type === 'scope' ? 'SCOPE' :
+                           item.type === 'deepen' ? 'DEEP' :
+                           item.type === 'delegation' ? 'TASK' :
+                           item.type === 'technique' ? 'MEM' :
+                           item.type === 'intel' ? 'INTEL' :
                            item.type === 'waf' ? 'WAF' :
                            item.type === 'reasoning' ? 'AI' :
                            item.type === 'thought' ? 'SYS' :
@@ -1030,6 +1157,10 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
 
                         {/* Message */}
                         <span className={`font-terminal text-[9px] leading-relaxed flex-1 ${
+                          isReact ? 'text-sky-300' :
+                          isAdversarial ? 'text-pink-300' :
+                          isScope ? 'text-emerald-300' :
+                          isDeepen ? 'text-indigo-300' :
                           isIntel ? 'text-purple-300' :
                           isWaf ? 'text-orange-300' :
                           isVuln ? 'text-red-300' :
@@ -1139,6 +1270,13 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
                             ? <span className="font-terminal text-[8px] px-1 py-px rounded bg-amber-500/10 text-amber-400 border border-amber-500/20">PARTIAL</span>
                             : null
                         })()}
+                        {/* Adversarial critic badge */}
+                        {vuln.adversarial_verdict === 'confirmed' && (
+                          <span className="font-terminal text-[8px] px-1 py-px rounded bg-pink-500/10 text-pink-400 border border-pink-500/20">CRITIC OK</span>
+                        )}
+                        {vuln.adversarial_verdict === 'downgraded' && (
+                          <span className="font-terminal text-[8px] px-1 py-px rounded bg-amber-500/10 text-amber-400 border border-amber-500/20">DOWNGRADED</span>
+                        )}
                       </div>
                       <span className="font-terminal text-[9px] text-[#52525b]">{vuln.payload ? String(vuln.payload).slice(0, 20) : ''}</span>
                     </div>
