@@ -1,6 +1,9 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo } from 'react'
+import { motion, AnimatePresence } from 'framer-motion'
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api'
+
+// ── types ────────────────────────────────────────────────────────────────────
 
 interface ComplianceItem {
   control?: string
@@ -9,6 +12,8 @@ interface ComplianceItem {
   title: string
   detail: string
 }
+
+interface CVERef { id: string; desc: string; cvss: number }
 
 interface Finding {
   id: string
@@ -19,15 +24,11 @@ interface Finding {
   payload: string
   proof: string
   cwe: string
-  compliance: {
-    iso27001: ComplianceItem[]
-    hipaa: ComplianceItem[]
-    soc2: ComplianceItem[]
-  }
-  proof_data: {
-    has_video: boolean
-    has_screenshots: boolean
-  }
+  cvss: { score: number; range: string; vector: string }
+  cves: CVERef[]
+  remediation: string
+  compliance: { iso27001: ComplianceItem[]; hipaa: ComplianceItem[]; soc2: ComplianceItem[] }
+  proof_data: { has_video: boolean; has_screenshots: boolean }
 }
 
 interface ComplianceSummary {
@@ -44,457 +45,567 @@ interface FindingsData {
   findings: Finding[]
   totalFindings: number
   severityCounts: Record<string, number>
+  totalCVEs: number
   compliance: ComplianceSummary
   completedAt: string
 }
 
-interface Props {
-  scanId: string
-  targetUrl: string
-  onBack: () => void
+interface Props { scanId: string; targetUrl: string; onBack: () => void }
+
+// ── severity config ──────────────────────────────────────────────────────────
+
+const SEV_ORDER: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 }
+
+const SEV_BADGE: Record<string, string> = {
+  critical: 'bg-red-500/20 text-red-400 border-red-500/30',
+  high:     'bg-orange-500/20 text-orange-400 border-orange-500/30',
+  medium:   'bg-yellow-500/20 text-yellow-400 border-yellow-500/30',
+  low:      'bg-[#1a1a1a] text-[#71717a] border-[#2a2a2a]',
 }
 
-const SEVERITY_CONFIG: Record<string, { color: string; bg: string; border: string; label: string }> = {
-  critical: { color: 'text-red-400', bg: 'bg-red-500/10', border: 'border-red-500/20', label: 'CRITICAL' },
-  high: { color: 'text-orange-400', bg: 'bg-orange-500/10', border: 'border-orange-500/20', label: 'HIGH' },
-  medium: { color: 'text-amber-400', bg: 'bg-amber-500/10', border: 'border-amber-500/20', label: 'MEDIUM' },
-  low: { color: 'text-blue-400', bg: 'bg-blue-500/10', border: 'border-blue-500/20', label: 'LOW' },
+const SEV_GLOW: Record<string, string> = {
+  critical: 'rgba(239,68,68,0.12)',
+  high:     'rgba(249,115,22,0.08)',
+  medium:   'rgba(234,179,8,0.06)',
+  low:      'transparent',
 }
 
-const FRAMEWORK_CONFIG = {
-  iso27001: { label: 'ISO 27001', color: 'text-blue-400', bg: 'bg-blue-500/10', border: 'border-blue-500/20', icon: '🛡' },
-  hipaa: { label: 'HIPAA', color: 'text-emerald-400', bg: 'bg-emerald-500/10', border: 'border-emerald-500/20', icon: '🏥' },
-  soc2: { label: 'SOC 2', color: 'text-violet-400', bg: 'bg-violet-500/10', border: 'border-violet-500/20', icon: '🔒' },
+const SEV_DOT: Record<string, string> = {
+  critical: 'bg-red-500',
+  high:     'bg-orange-500',
+  medium:   'bg-amber-500',
+  low:      'bg-[#52525b]',
 }
+
+const FW_CONFIG: Record<string, { label: string; color: string; dotColor: string }> = {
+  iso27001: { label: 'ISO 27001',  color: 'text-blue-400',    dotColor: 'bg-blue-500'    },
+  hipaa:    { label: 'HIPAA',      color: 'text-emerald-400', dotColor: 'bg-emerald-500'  },
+  soc2:     { label: 'SOC 2',     color: 'text-violet-400',  dotColor: 'bg-violet-500'   },
+}
+
+type DetailTab = 'evidence' | 'cves' | 'compliance'
+
+// ── component ────────────────────────────────────────────────────────────────
 
 export default function FindingsPage({ scanId, targetUrl, onBack }: Props) {
   const [data, setData] = useState<FindingsData | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [expandedFinding, setExpandedFinding] = useState<string | null>(null)
-  const [activeTab, setActiveTab] = useState<'findings' | 'compliance'>('findings')
-  const [severityFilter, setSeverityFilter] = useState<string | null>(null)
+  const [selected, setSelected] = useState<Finding | null>(null)
+  const [sevFilter, setSevFilter] = useState<string>('all')
+  const [detailTab, setDetailTab] = useState<DetailTab>('evidence')
 
   useEffect(() => {
-    async function fetchFindings() {
+    (async () => {
       try {
         const res = await fetch(`${API_BASE}/findings/${scanId}`)
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        const json = await res.json()
-        setData(json)
-      } catch (e: any) {
-        setError(e.message)
-      } finally {
-        setLoading(false)
-      }
-    }
-    fetchFindings()
+        setData(await res.json())
+      } catch (e: any) { setError(e.message) }
+      finally { setLoading(false) }
+    })()
   }, [scanId])
+
+  // Auto-select first finding
+  useEffect(() => {
+    if (data?.findings.length && !selected) setSelected(data.findings[0])
+  }, [data])
+
+  const filtered = useMemo(() => {
+    if (!data) return []
+    return sevFilter === 'all' ? data.findings : data.findings.filter(f => f.severity === sevFilter)
+  }, [data, sevFilter])
+
+  const sevCounts = useMemo(() => {
+    const c: Record<string, number> = { critical: 0, high: 0, medium: 0, low: 0 }
+    data?.findings.forEach(f => { if (f.severity in c) c[f.severity]++ })
+    return c
+  }, [data])
+
+  const totalCompliance = useMemo(() => {
+    if (!data) return 0
+    return (data.compliance.iso27001.controls_violated || 0) +
+           (data.compliance.hipaa.sections_violated || 0) +
+           (data.compliance.soc2.criteria_violated || 0)
+  }, [data])
+
+  // ── loading / error ────────────────────────────────────────────────────────
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-[#080808] flex items-center justify-center">
-        <div className="text-center">
-          <div className="w-6 h-6 border-2 border-[#22c55e]/30 border-t-[#22c55e] rounded-full animate-spin mx-auto mb-3" />
-          <div className="font-terminal text-xs text-[#52525b]">LOADING FINDINGS...</div>
-        </div>
+      <div className="h-screen bg-[#080808] flex items-center justify-center">
+        <div className="w-5 h-5 border-2 border-[#22c55e]/30 border-t-[#22c55e] rounded-full animate-spin" />
       </div>
     )
   }
 
   if (error || !data) {
     return (
-      <div className="min-h-screen bg-[#080808] flex items-center justify-center">
+      <div className="h-screen bg-[#080808] flex items-center justify-center">
         <div className="text-center">
-          <div className="font-terminal text-xs text-red-400 mb-2">FAILED TO LOAD FINDINGS</div>
-          <div className="font-terminal text-[10px] text-[#52525b] mb-4">{error}</div>
-          <button onClick={onBack} className="font-terminal text-[10px] px-3 py-1.5 border border-[#1a1a1a] text-[#a1a1aa] hover:border-[#2a2a2a] rounded">
-            BACK TO SCAN
+          <div className="font-terminal text-[10px] text-red-400 mb-2">FAILED TO LOAD FINDINGS</div>
+          <div className="font-terminal text-[9px] text-[#52525b] mb-3">{error}</div>
+          <button onClick={onBack} className="font-terminal text-[9px] px-3 py-1 border border-[#1a1a1a] text-[#a1a1aa] hover:border-[#2a2a2a] rounded cursor-pointer transition-colors">
+            ← BACK
           </button>
         </div>
       </div>
     )
   }
 
-  const filteredFindings = severityFilter
-    ? data.findings.filter(f => f.severity === severityFilter)
-    : data.findings
-
-  const totalCompliance =
-    (data.compliance.iso27001.controls_violated || 0) +
-    (data.compliance.hipaa.sections_violated || 0) +
-    (data.compliance.soc2.criteria_violated || 0)
+  const riskColor = data.riskScore >= 70 ? '#ef4444' : data.riskScore >= 40 ? '#f59e0b' : '#22c55e'
 
   return (
-    <div className="min-h-screen bg-[#080808] text-[#e4e4e7]">
-      {/* Scanline overlay */}
-      <div className="fixed inset-0 pointer-events-none opacity-[0.015]"
-        style={{ backgroundImage: 'repeating-linear-gradient(0deg, transparent, transparent 2px, rgba(255,255,255,0.03) 2px, rgba(255,255,255,0.03) 4px)' }}
-      />
+    <div className="flex flex-col h-screen bg-[#080808]">
 
-      {/* Top Bar */}
-      <div className="h-11 shrink-0 border-b border-[#1a1a1a] flex items-center px-4 gap-4 sticky top-0 bg-[#080808] z-20">
-        <button onClick={onBack} className="font-terminal text-[10px] text-[#52525b] hover:text-[#a1a1aa] transition-colors">
-          ← BACK
+      {/* ── Header ────────────────────────────────────────────────────────── */}
+      <div className="h-11 shrink-0 border-b border-[#1a1a1a] flex items-center px-4 gap-3">
+        <button onClick={onBack}
+          className="text-[#52525b] hover:text-white font-terminal text-sm transition-colors cursor-pointer">
+          ←
         </button>
         <div className="w-px h-4 bg-[#1a1a1a]" />
-        <div className="flex items-center gap-2">
-          <div className="w-2 h-2 rounded-full bg-[#22c55e]" />
-          <span className="font-terminal text-xs text-[#a1a1aa] tracking-widest">PHANTOM</span>
+        <div className="flex items-center gap-1.5">
+          <div className="w-1.5 h-1.5 rounded-full bg-violet-500" />
+          <span className="font-terminal text-[10px] text-violet-400 tracking-widest">FINDINGS</span>
         </div>
         <div className="w-px h-4 bg-[#1a1a1a]" />
-        <span className="font-terminal text-[10px] text-[#52525b]">FINDINGS REPORT</span>
-        <div className="flex-1" />
-        <button
-          onClick={() => window.open(`${API_BASE}/reports/${scanId}/download`)}
-          className="font-terminal text-[10px] px-2.5 py-1 border border-[#1a1a1a] text-[#a1a1aa] hover:border-[#2a2a2a] hover:text-white rounded cursor-pointer transition-colors"
-        >
-          DOWNLOAD REPORT
-        </button>
+        <span className="font-terminal text-[10px] text-[#52525b] truncate max-w-xs">{targetUrl}</span>
+
+        {/* Stats row */}
+        <div className="ml-auto flex items-center gap-4">
+          {/* Risk gauge */}
+          <div className="flex items-center gap-1.5">
+            <div className="relative w-7 h-7">
+              <svg className="w-full h-full -rotate-90" viewBox="0 0 36 36">
+                <circle cx="18" cy="18" r="14" fill="none" stroke="#1a1a1a" strokeWidth="2.5" />
+                <circle cx="18" cy="18" r="14" fill="none" stroke={riskColor} strokeWidth="2.5" strokeLinecap="round"
+                  strokeDasharray={`${(data.riskScore / 100) * 88} 88`}
+                  style={{ transition: 'all 0.5s ease-out' }} />
+              </svg>
+              <div className="absolute inset-0 flex items-center justify-center">
+                <span className="font-terminal text-[8px] font-bold" style={{ color: riskColor }}>{data.riskScore}</span>
+              </div>
+            </div>
+            <span className="font-terminal text-[8px] text-[#52525b]">RISK</span>
+          </div>
+
+          <div className="w-px h-4 bg-[#1a1a1a]" />
+
+          {/* Severity pills */}
+          <div className="flex items-center gap-1">
+            {sevCounts.critical > 0 && <span className="font-terminal text-[9px] text-red-400">{sevCounts.critical}C</span>}
+            {sevCounts.high > 0 && <span className="font-terminal text-[9px] text-orange-400">{sevCounts.high}H</span>}
+            {sevCounts.medium > 0 && <span className="font-terminal text-[9px] text-amber-400">{sevCounts.medium}M</span>}
+            {sevCounts.low > 0 && <span className="font-terminal text-[9px] text-blue-400">{sevCounts.low}L</span>}
+          </div>
+
+          <div className="w-px h-4 bg-[#1a1a1a]" />
+
+          <div className="flex items-center gap-1">
+            <span className="font-terminal text-[9px] text-cyan-400">{data.totalCVEs}</span>
+            <span className="font-terminal text-[8px] text-[#52525b]">CVEs</span>
+          </div>
+
+          <div className="w-px h-4 bg-[#1a1a1a]" />
+
+          <div className="flex items-center gap-1">
+            <span className="font-terminal text-[9px] text-violet-400">{totalCompliance}</span>
+            <span className="font-terminal text-[8px] text-[#52525b]">VIOLATIONS</span>
+          </div>
+
+          <div className="w-px h-4 bg-[#1a1a1a]" />
+
+          <button
+            onClick={() => window.open(`${API_BASE}/reports/${scanId}/download`)}
+            className="font-terminal text-[9px] px-2 py-0.5 border border-[#1a1a1a] text-[#71717a] hover:border-[#2a2a2a] hover:text-white rounded cursor-pointer transition-colors"
+          >
+            DOWNLOAD REPORT
+          </button>
+        </div>
       </div>
 
-      <div className="max-w-6xl mx-auto px-6 py-6">
-        {/* Header Cards */}
-        <div className="grid grid-cols-4 gap-3 mb-6">
-          {/* Risk Score */}
-          <div className="border border-[#1a1a1a] bg-[#0a0a0a] rounded-lg p-4">
-            <div className="font-terminal text-[10px] text-[#52525b] tracking-widest mb-2">RISK SCORE</div>
-            <div className={`font-terminal text-3xl font-bold ${
-              data.riskScore >= 70 ? 'text-red-400' : data.riskScore >= 40 ? 'text-amber-400' : 'text-green-400'
-            }`}>
-              {data.riskScore}<span className="text-base text-[#52525b]">/100</span>
-            </div>
+      {/* ── Body: three panels ────────────────────────────────────────────── */}
+      <div className="flex-1 flex overflow-hidden min-h-0">
+
+        {/* ── LEFT: Findings list ─────────────────────────────────────────── */}
+        <div className="w-72 shrink-0 border-r border-[#1a1a1a] flex flex-col overflow-hidden">
+          {/* Filter bar */}
+          <div className="h-7 shrink-0 bg-[#000] border-b border-[#1a1a1a] flex items-center px-3 gap-1">
+            {(['all', 'critical', 'high', 'medium', 'low'] as const).map(s => (
+              <button key={s} onClick={() => setSevFilter(s)}
+                className={`font-terminal text-[8px] px-1.5 py-px rounded border transition-colors cursor-pointer ${
+                  sevFilter === s
+                    ? s === 'all' ? 'border-[#3f3f46] text-white bg-[#1a1a1a]' : `${SEV_BADGE[s]} border`
+                    : 'border-transparent text-[#3f3f46] hover:text-[#71717a]'
+                }`}>
+                {s === 'all' ? `ALL ${data.totalFindings}` : `${s.slice(0,4).toUpperCase()} ${sevCounts[s] ?? 0}`}
+              </button>
+            ))}
           </div>
 
-          {/* Total Findings */}
-          <div className="border border-[#1a1a1a] bg-[#0a0a0a] rounded-lg p-4">
-            <div className="font-terminal text-[10px] text-[#52525b] tracking-widest mb-2">TOTAL FINDINGS</div>
-            <div className="font-terminal text-3xl font-bold text-[#e4e4e7]">{data.totalFindings}</div>
-            <div className="flex gap-2 mt-1">
-              {data.severityCounts.critical > 0 && <span className="font-terminal text-[9px] text-red-400">{data.severityCounts.critical} CRIT</span>}
-              {data.severityCounts.high > 0 && <span className="font-terminal text-[9px] text-orange-400">{data.severityCounts.high} HIGH</span>}
-              {data.severityCounts.medium > 0 && <span className="font-terminal text-[9px] text-amber-400">{data.severityCounts.medium} MED</span>}
-              {data.severityCounts.low > 0 && <span className="font-terminal text-[9px] text-blue-400">{data.severityCounts.low} LOW</span>}
-            </div>
-          </div>
-
-          {/* Compliance Impact */}
-          <div className="border border-[#1a1a1a] bg-[#0a0a0a] rounded-lg p-4">
-            <div className="font-terminal text-[10px] text-[#52525b] tracking-widest mb-2">COMPLIANCE IMPACT</div>
-            <div className="font-terminal text-3xl font-bold text-violet-400">{totalCompliance}</div>
-            <div className="font-terminal text-[9px] text-[#52525b]">controls violated</div>
-          </div>
-
-          {/* Target */}
-          <div className="border border-[#1a1a1a] bg-[#0a0a0a] rounded-lg p-4">
-            <div className="font-terminal text-[10px] text-[#52525b] tracking-widest mb-2">TARGET</div>
-            <div className="font-terminal text-xs text-[#a1a1aa] break-all">{targetUrl}</div>
-            {data.completedAt && (
-              <div className="font-terminal text-[9px] text-[#52525b] mt-1">
-                {new Date(data.completedAt).toLocaleDateString()}
+          {/* List */}
+          <div className="flex-1 overflow-y-auto">
+            {filtered.length === 0 ? (
+              <div className="h-full flex items-center justify-center">
+                <span className="font-terminal text-[10px] text-[#52525b]">no findings</span>
               </div>
-            )}
+            ) : filtered.map((f) => {
+              const isActive = selected?.id === f.id
+              return (
+                <motion.div
+                  key={f.id}
+                  onClick={() => { setSelected(f); setDetailTab('evidence') }}
+                  initial={{ opacity: 0, x: -4 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  transition={{ duration: 0.1 }}
+                  className={`px-3 py-2.5 border-b border-[#0f0f0f] cursor-pointer transition-colors ${
+                    isActive
+                      ? 'bg-[#0f1218] border-l-2 border-l-violet-500/50'
+                      : 'hover:bg-[#0d0d0d] border-l-2 border-l-transparent'
+                  }`}
+                  style={isActive ? { boxShadow: `inset 0 0 20px ${SEV_GLOW[f.severity] ?? 'transparent'}` } : {}}
+                >
+                  <div className="flex items-center gap-2 mb-1">
+                    <span className={`font-terminal text-[8px] px-1.5 py-0.5 rounded border ${SEV_BADGE[f.severity] ?? SEV_BADGE.low}`}>
+                      {f.severity.toUpperCase()}
+                    </span>
+                    <span className="font-terminal text-[10px] text-[#e4e4e7] truncate flex-1">
+                      {f.vulnType}
+                    </span>
+                    <span className={`font-terminal text-[8px] font-bold ${
+                      f.cvss.score >= 9 ? 'text-red-400' : f.cvss.score >= 7 ? 'text-orange-400' : f.cvss.score >= 4 ? 'text-amber-400' : 'text-[#71717a]'
+                    }`}>{f.cvss.score.toFixed(1)}</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className={`font-terminal text-[9px] px-1 rounded ${
+                      f.method === 'POST' ? 'text-green-400 bg-green-500/10' : f.method === 'PUT' ? 'text-amber-400 bg-amber-500/10' : 'text-blue-400 bg-blue-500/10'
+                    }`}>{f.method}</span>
+                    <span className="font-terminal text-[9px] text-[#52525b] truncate">{f.endpoint}</span>
+                  </div>
+                  {isActive && f.cwe && (
+                    <div className="mt-1 flex items-center gap-1.5">
+                      <span className="font-terminal text-[8px] text-[#3f3f46] border border-[#1a1a1a] px-1 rounded">{f.cwe}</span>
+                      {f.cves.length > 0 && <span className="font-terminal text-[8px] text-cyan-400/60">{f.cves.length} CVEs</span>}
+                    </div>
+                  )}
+                </motion.div>
+              )
+            })}
           </div>
         </div>
 
-        {/* Tab bar */}
-        <div className="flex items-center gap-1 mb-4 border-b border-[#1a1a1a] pb-2">
-          <button
-            onClick={() => setActiveTab('findings')}
-            className={`font-terminal text-[10px] px-3 py-1.5 rounded-t transition-colors ${
-              activeTab === 'findings'
-                ? 'text-[#e4e4e7] bg-[#1a1a1a] border border-[#2a2a2a] border-b-0'
-                : 'text-[#52525b] hover:text-[#a1a1aa]'
-            }`}
-          >
-            FINDINGS ({data.totalFindings})
-          </button>
-          <button
-            onClick={() => setActiveTab('compliance')}
-            className={`font-terminal text-[10px] px-3 py-1.5 rounded-t transition-colors ${
-              activeTab === 'compliance'
-                ? 'text-[#e4e4e7] bg-[#1a1a1a] border border-[#2a2a2a] border-b-0'
-                : 'text-[#52525b] hover:text-[#a1a1aa]'
-            }`}
-          >
-            COMPLIANCE ({totalCompliance})
-          </button>
+        {/* ── CENTER: Detail view ─────────────────────────────────────────── */}
+        <div className="flex-1 flex flex-col overflow-hidden border-r border-[#1a1a1a]">
+          {selected ? (
+            <>
+              {/* Detail header */}
+              <div className="shrink-0 bg-[#000] border-b border-[#1a1a1a]">
+                <div className="px-4 py-3">
+                  <div className="flex items-center gap-2 mb-1.5">
+                    <div className={`w-2 h-2 rounded-full ${SEV_DOT[selected.severity] ?? 'bg-[#52525b]'}`} />
+                    <span className="font-terminal text-sm text-[#e4e4e7]">{selected.vulnType}</span>
+                    <span className="font-terminal text-[9px] text-[#3f3f46]">{selected.id}</span>
+                  </div>
+                  <div className="flex items-center gap-3 font-terminal text-[9px]">
+                    <span className="text-[#52525b]">{selected.method} {selected.endpoint}</span>
+                    <span className="text-[#3f3f46]">|</span>
+                    <span className="text-[#52525b]">{selected.cwe}</span>
+                    <span className="text-[#3f3f46]">|</span>
+                    <span className={`font-bold ${
+                      selected.cvss.score >= 9 ? 'text-red-400' : selected.cvss.score >= 7 ? 'text-orange-400' : 'text-amber-400'
+                    }`}>CVSS {selected.cvss.score.toFixed(1)}</span>
+                    <span className="text-[#3f3f46]">{selected.cvss.range}</span>
+                  </div>
+                </div>
 
-          {activeTab === 'findings' && (
-            <div className="flex items-center gap-1 ml-4">
-              <button
-                onClick={() => setSeverityFilter(null)}
-                className={`font-terminal text-[9px] px-2 py-1 rounded transition-colors ${
-                  !severityFilter ? 'bg-[#1a1a1a] text-[#e4e4e7]' : 'text-[#52525b] hover:text-[#a1a1aa]'
-                }`}
-              >ALL</button>
-              {['critical', 'high', 'medium', 'low'].map(sev => {
-                const count = data.severityCounts[sev] || 0
-                if (count === 0) return null
-                const cfg = SEVERITY_CONFIG[sev]
-                return (
-                  <button
-                    key={sev}
-                    onClick={() => setSeverityFilter(severityFilter === sev ? null : sev)}
-                    className={`font-terminal text-[9px] px-2 py-1 rounded transition-colors ${
-                      severityFilter === sev ? `${cfg.bg} ${cfg.color} border ${cfg.border}` : 'text-[#52525b] hover:text-[#a1a1aa]'
-                    }`}
-                  >{cfg.label} ({count})</button>
-                )
-              })}
-            </div>
-          )}
-        </div>
+                {/* Sub-tabs */}
+                <div className="px-4 flex items-center gap-1 pb-0">
+                  {([
+                    { id: 'evidence' as DetailTab, label: 'EVIDENCE' },
+                    { id: 'cves' as DetailTab, label: `CVEs (${selected.cves.length})` },
+                    { id: 'compliance' as DetailTab, label: 'COMPLIANCE' },
+                  ]).map(tab => (
+                    <button key={tab.id} onClick={() => setDetailTab(tab.id)}
+                      className={`font-terminal text-[8px] px-2 py-1 rounded-t border-b-2 transition-colors cursor-pointer ${
+                        detailTab === tab.id
+                          ? 'text-[#e4e4e7] border-violet-500'
+                          : 'text-[#3f3f46] border-transparent hover:text-[#71717a]'
+                      }`}>
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
-        {/* Findings Tab */}
-        {activeTab === 'findings' && (
-          <div className="space-y-3">
-            {filteredFindings.map(finding => {
-              const isExpanded = expandedFinding === finding.id
-              const sev = SEVERITY_CONFIG[finding.severity] || SEVERITY_CONFIG.low
+              {/* Detail content */}
+              <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                <AnimatePresence mode="wait">
 
-              return (
-                <div
-                  key={finding.id}
-                  className={`border rounded-lg transition-all ${
-                    isExpanded ? 'border-[#2a2a2a] bg-[#0d0d0d]' : 'border-[#1a1a1a] bg-[#0a0a0a] hover:border-[#242424]'
-                  }`}
-                >
-                  {/* Finding header - always visible */}
-                  <button
-                    onClick={() => setExpandedFinding(isExpanded ? null : finding.id)}
-                    className="w-full text-left p-4 flex items-center gap-3"
-                  >
-                    <span className={`font-terminal text-[9px] px-2 py-0.5 rounded border uppercase shrink-0 ${sev.bg} ${sev.color} ${sev.border}`}>
-                      {sev.label}
-                    </span>
-                    <span className="font-terminal text-[10px] text-[#52525b] shrink-0">{finding.id}</span>
-                    <span className="font-terminal text-sm text-[#e4e4e7] font-medium">{finding.vulnType}</span>
-                    <span className="font-terminal text-[10px] text-[#52525b] ml-auto shrink-0">
-                      {finding.method} {finding.endpoint}
-                    </span>
-                    {finding.cwe && (
-                      <span className="font-terminal text-[9px] text-[#52525b] border border-[#1a1a1a] px-1.5 py-0.5 rounded shrink-0">
-                        {finding.cwe}
-                      </span>
-                    )}
-                    <span className="font-terminal text-[10px] text-[#52525b] shrink-0">
-                      {isExpanded ? '▲' : '▼'}
-                    </span>
-                  </button>
+                  {/* ── EVIDENCE TAB ── */}
+                  {detailTab === 'evidence' && (
+                    <motion.div key="evidence" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+                      transition={{ duration: 0.1 }} className="space-y-4">
 
-                  {/* Expanded detail */}
-                  {isExpanded && (
-                    <div className="px-4 pb-4 border-t border-[#1a1a1a] pt-4 space-y-4">
+                      {/* Remediation */}
+                      <div className="rounded border border-green-500/20 bg-green-500/[0.03]">
+                        <div className="px-3 py-2 border-b border-green-500/10 flex items-center gap-1.5">
+                          <div className="w-1.5 h-1.5 rounded-full bg-green-500" />
+                          <span className="font-terminal text-[9px] text-green-400 tracking-widest">FIX</span>
+                        </div>
+                        <div className="px-3 py-2.5 font-terminal text-[10px] text-[#a1a1aa] leading-relaxed">
+                          {selected.remediation}
+                        </div>
+                      </div>
+
                       {/* Evidence */}
-                      <div>
-                        <div className="font-terminal text-[10px] text-[#a1a1aa] tracking-widest mb-2">EVIDENCE</div>
-                        <div className="bg-[#080808] border border-[#1a1a1a] rounded p-3 font-terminal text-[11px] text-[#a1a1aa] leading-relaxed whitespace-pre-wrap">
-                          {finding.proof || 'No proof data available'}
+                      <div className="rounded border border-[#1a1a1a]">
+                        <div className="px-3 py-1.5 border-b border-[#1a1a1a] bg-[#000]">
+                          <span className="font-terminal text-[8px] text-[#52525b] tracking-widest">EVIDENCE</span>
+                        </div>
+                        <div className="px-3 py-2.5 font-terminal text-[10px] text-[#a1a1aa] leading-relaxed whitespace-pre-wrap max-h-48 overflow-y-auto bg-[#060606]">
+                          {selected.proof || 'No evidence captured'}
                         </div>
                       </div>
 
                       {/* Payload */}
-                      {finding.payload && (
-                        <div>
-                          <div className="font-terminal text-[10px] text-[#a1a1aa] tracking-widest mb-2">PAYLOAD</div>
-                          <div className="bg-[#080808] border border-[#1a1a1a] rounded p-3 font-terminal text-[11px] text-red-400 break-all">
-                            {finding.payload}
+                      {selected.payload && (
+                        <div className="rounded border border-[#1a1a1a]">
+                          <div className="px-3 py-1.5 border-b border-[#1a1a1a] bg-[#000]">
+                            <span className="font-terminal text-[8px] text-[#52525b] tracking-widest">PAYLOAD</span>
                           </div>
-                        </div>
-                      )}
-
-                      {/* Compliance mapping */}
-                      {(finding.compliance.iso27001.length > 0 || finding.compliance.hipaa.length > 0 || finding.compliance.soc2.length > 0) && (
-                        <div>
-                          <div className="font-terminal text-[10px] text-[#a1a1aa] tracking-widest mb-2">COMPLIANCE IMPACT</div>
-                          <div className="grid grid-cols-3 gap-3">
-                            {Object.entries(FRAMEWORK_CONFIG).map(([key, cfg]) => {
-                              const items = finding.compliance[key as keyof typeof finding.compliance]
-                              if (items.length === 0) return null
-                              return (
-                                <div key={key} className={`border rounded-lg p-3 ${cfg.bg} ${cfg.border}`}>
-                                  <div className="flex items-center gap-1.5 mb-2">
-                                    <span>{cfg.icon}</span>
-                                    <span className={`font-terminal text-[10px] ${cfg.color} tracking-widest`}>{cfg.label}</span>
-                                  </div>
-                                  {items.map((item, i) => (
-                                    <div key={i} className="mb-1.5 last:mb-0">
-                                      <div className="font-terminal text-[10px] text-[#e4e4e7]">
-                                        {item.control || item.section || item.criteria}
-                                      </div>
-                                      <div className="font-terminal text-[9px] text-[#a1a1aa]">{item.title}</div>
-                                      <div className="font-terminal text-[9px] text-[#52525b]">{item.detail}</div>
-                                    </div>
-                                  ))}
-                                </div>
-                              )
-                            })}
+                          <div className="px-3 py-2.5 font-terminal text-[10px] text-red-400 break-all bg-[#060606]">
+                            {selected.payload}
                           </div>
                         </div>
                       )}
 
                       {/* Proof artifacts */}
-                      {(finding.proof_data.has_video || finding.proof_data.has_screenshots) && (
-                        <div>
-                          <div className="font-terminal text-[10px] text-[#a1a1aa] tracking-widest mb-2">PROOF ARTIFACTS</div>
-                          <div className="flex gap-2">
-                            {finding.proof_data.has_screenshots && (
-                              <div className="flex gap-2">
-                                <img
-                                  src={`${API_BASE}/proofs/${scanId}/vuln_${parseInt(finding.id.replace('F-', '')) - 1}/before.png`}
-                                  alt="Before"
-                                  className="h-32 rounded border border-[#1a1a1a] object-cover"
-                                  onError={(e) => (e.currentTarget.style.display = 'none')}
-                                />
-                                <img
-                                  src={`${API_BASE}/proofs/${scanId}/vuln_${parseInt(finding.id.replace('F-', '')) - 1}/after.png`}
-                                  alt="After"
-                                  className="h-32 rounded border border-[#1a1a1a] object-cover"
-                                  onError={(e) => (e.currentTarget.style.display = 'none')}
-                                />
-                              </div>
+                      {(selected.proof_data.has_video || selected.proof_data.has_screenshots) && (
+                        <div className="rounded border border-[#1a1a1a]">
+                          <div className="px-3 py-1.5 border-b border-[#1a1a1a] bg-[#000]">
+                            <span className="font-terminal text-[8px] text-[#52525b] tracking-widest">PROOF ARTIFACTS</span>
+                          </div>
+                          <div className="px-3 py-2.5 flex gap-3 items-start">
+                            {selected.proof_data.has_screenshots && (
+                              <>
+                                <div className="space-y-1">
+                                  <div className="font-terminal text-[7px] text-[#3f3f46] uppercase">Before</div>
+                                  <img
+                                    src={`${API_BASE}/proofs/${scanId}/vuln_${parseInt(selected.id.replace('F-', '')) - 1}/before.png`}
+                                    alt="Before" className="h-28 rounded border border-[#1a1a1a] object-cover"
+                                    onError={(e) => (e.currentTarget.style.display = 'none')} />
+                                </div>
+                                <div className="space-y-1">
+                                  <div className="font-terminal text-[7px] text-[#3f3f46] uppercase">After</div>
+                                  <img
+                                    src={`${API_BASE}/proofs/${scanId}/vuln_${parseInt(selected.id.replace('F-', '')) - 1}/after.png`}
+                                    alt="After" className="h-28 rounded border border-[#1a1a1a] object-cover"
+                                    onError={(e) => (e.currentTarget.style.display = 'none')} />
+                                </div>
+                              </>
                             )}
-                            {finding.proof_data.has_video && (
+                            {selected.proof_data.has_video && (
                               <button
-                                onClick={() => window.open(`${API_BASE}/proofs/${scanId}/vuln_${parseInt(finding.id.replace('F-', '')) - 1}/video`)}
-                                className="font-terminal text-[10px] px-3 py-1.5 border border-cyan-500/30 text-cyan-400 hover:bg-cyan-500/10 rounded transition-colors"
-                              >
+                                onClick={() => window.open(`${API_BASE}/proofs/${scanId}/vuln_${parseInt(selected.id.replace('F-', '')) - 1}/video`)}
+                                className="font-terminal text-[9px] px-3 py-1.5 border border-cyan-500/30 text-cyan-400 hover:bg-cyan-500/10 rounded cursor-pointer transition-colors self-center">
                                 PLAY VIDEO
                               </button>
                             )}
                           </div>
                         </div>
                       )}
-                    </div>
+
+                      {/* CVSS detail */}
+                      <div className="rounded border border-[#1a1a1a]">
+                        <div className="px-3 py-1.5 border-b border-[#1a1a1a] bg-[#000]">
+                          <span className="font-terminal text-[8px] text-[#52525b] tracking-widest">CVSS 3.1</span>
+                        </div>
+                        <div className="px-3 py-2.5 flex items-center gap-4">
+                          <div className={`font-terminal text-2xl font-bold ${
+                            selected.cvss.score >= 9 ? 'text-red-400' : selected.cvss.score >= 7 ? 'text-orange-400' : 'text-amber-400'
+                          }`}>{selected.cvss.score.toFixed(1)}</div>
+                          <div>
+                            <div className="font-terminal text-[9px] text-[#71717a]">Range: {selected.cvss.range}</div>
+                            {selected.cvss.vector && (
+                              <div className="font-terminal text-[8px] text-[#3f3f46] mt-0.5 break-all">{selected.cvss.vector}</div>
+                            )}
+                          </div>
+                          {/* Score bar */}
+                          <div className="flex-1 h-1.5 bg-[#1a1a1a] rounded-full overflow-hidden">
+                            <div className={`h-full rounded-full ${
+                              selected.cvss.score >= 9 ? 'bg-red-500' : selected.cvss.score >= 7 ? 'bg-orange-500' : selected.cvss.score >= 4 ? 'bg-amber-500' : 'bg-blue-500'
+                            }`} style={{ width: `${(selected.cvss.score / 10) * 100}%` }} />
+                          </div>
+                        </div>
+                      </div>
+                    </motion.div>
                   )}
-                </div>
-              )
-            })}
 
-            {filteredFindings.length === 0 && (
-              <div className="text-center py-12">
-                <div className="font-terminal text-xs text-[#52525b]">
-                  {severityFilter ? `No ${severityFilter.toUpperCase()} findings` : 'No findings recorded'}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Compliance Tab */}
-        {activeTab === 'compliance' && (
-          <div className="space-y-6">
-            {Object.entries(FRAMEWORK_CONFIG).map(([key, cfg]) => {
-              const framework = data.compliance[key as keyof typeof data.compliance]
-              const violations = key === 'iso27001'
-                ? (framework as ComplianceSummary['iso27001']).controls_violated
-                : key === 'hipaa'
-                  ? (framework as ComplianceSummary['hipaa']).sections_violated
-                  : (framework as ComplianceSummary['soc2']).criteria_violated
-              const items = key === 'iso27001'
-                ? (framework as ComplianceSummary['iso27001']).controls
-                : key === 'hipaa'
-                  ? (framework as ComplianceSummary['hipaa']).sections
-                  : (framework as ComplianceSummary['soc2']).criteria
-
-              // Collect all findings that violate this framework
-              const affectedFindings = data.findings.filter(f =>
-                f.compliance[key as keyof typeof f.compliance].length > 0
-              )
-
-              return (
-                <div key={key} className="border border-[#1a1a1a] bg-[#0a0a0a] rounded-lg overflow-hidden">
-                  {/* Framework header */}
-                  <div className={`p-4 border-b border-[#1a1a1a] ${cfg.bg}`}>
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <span className="text-lg">{cfg.icon}</span>
-                        <div>
-                          <div className={`font-terminal text-sm font-medium ${cfg.color}`}>{cfg.label}</div>
-                          <div className="font-terminal text-[10px] text-[#52525b]">{framework.framework}</div>
+                  {/* ── CVEs TAB ── */}
+                  {detailTab === 'cves' && (
+                    <motion.div key="cves" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+                      transition={{ duration: 0.1 }} className="space-y-2">
+                      {selected.cves.length === 0 ? (
+                        <div className="py-8 text-center font-terminal text-[10px] text-[#52525b]">
+                          No known CVEs mapped to this vulnerability class
                         </div>
-                      </div>
-                      <div className="text-right">
-                        <div className={`font-terminal text-2xl font-bold ${violations > 0 ? cfg.color : 'text-green-400'}`}>
-                          {violations}
-                        </div>
-                        <div className="font-terminal text-[9px] text-[#52525b]">
-                          {violations > 0 ? 'VIOLATIONS' : 'COMPLIANT'}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Violated controls */}
-                  {violations > 0 && (
-                    <div className="p-4">
-                      <div className="font-terminal text-[10px] text-[#a1a1aa] tracking-widest mb-3">
-                        VIOLATED CONTROLS
-                      </div>
-                      <div className="space-y-2">
-                        {items.map((controlId: string) => {
-                          // Find all findings that reference this control
-                          const relatedFindings = affectedFindings.filter(f => {
-                            const complianceItems = f.compliance[key as keyof typeof f.compliance]
-                            return complianceItems.some((item: ComplianceItem) =>
-                              (item.control || item.section || item.criteria) === controlId
-                            )
-                          })
-
-                          // Get the detail from the first matching finding
-                          let controlTitle = ''
-                          let controlDetail = ''
-                          for (const f of relatedFindings) {
-                            const complianceItems = f.compliance[key as keyof typeof f.compliance]
-                            const match = complianceItems.find((item: ComplianceItem) =>
-                              (item.control || item.section || item.criteria) === controlId
-                            )
-                            if (match) {
-                              controlTitle = match.title
-                              controlDetail = match.detail
-                              break
-                            }
-                          }
-
-                          return (
-                            <div key={controlId} className="border border-[#1a1a1a] rounded p-3 bg-[#080808]">
-                              <div className="flex items-center gap-2 mb-1">
-                                <span className={`font-terminal text-[11px] font-medium ${cfg.color}`}>{controlId}</span>
-                                <span className="font-terminal text-[10px] text-[#a1a1aa]">{controlTitle}</span>
-                              </div>
-                              <div className="font-terminal text-[9px] text-[#52525b] mb-2">{controlDetail}</div>
-                              <div className="flex flex-wrap gap-1">
-                                {relatedFindings.map(f => {
-                                  const s = SEVERITY_CONFIG[f.severity] || SEVERITY_CONFIG.low
-                                  return (
-                                    <button
-                                      key={f.id}
-                                      onClick={() => { setActiveTab('findings'); setExpandedFinding(f.id) }}
-                                      className={`font-terminal text-[9px] px-1.5 py-0.5 rounded border ${s.bg} ${s.color} ${s.border} hover:opacity-80 transition-opacity`}
-                                    >
-                                      {f.id}: {f.vulnType}
-                                    </button>
-                                  )
-                                })}
+                      ) : selected.cves.map(cve => (
+                        <div key={cve.id} className="rounded border border-[#1a1a1a] bg-[#060606] hover:border-[#2a2a2a] transition-colors">
+                          <div className="px-3 py-2.5">
+                            <div className="flex items-center justify-between mb-1.5">
+                              <span className="font-terminal text-[11px] text-cyan-400 font-medium">{cve.id}</span>
+                              <div className="flex items-center gap-1.5">
+                                <div className="w-10 h-1 bg-[#1a1a1a] rounded-full overflow-hidden">
+                                  <div className={`h-full rounded-full ${
+                                    cve.cvss >= 9 ? 'bg-red-500' : cve.cvss >= 7 ? 'bg-orange-500' : 'bg-amber-500'
+                                  }`} style={{ width: `${(cve.cvss / 10) * 100}%` }} />
+                                </div>
+                                <span className={`font-terminal text-[9px] font-bold ${
+                                  cve.cvss >= 9 ? 'text-red-400' : cve.cvss >= 7 ? 'text-orange-400' : 'text-amber-400'
+                                }`}>{cve.cvss}</span>
                               </div>
                             </div>
+                            <div className="font-terminal text-[9px] text-[#71717a] leading-relaxed">{cve.desc}</div>
+                          </div>
+                        </div>
+                      ))}
+                    </motion.div>
+                  )}
+
+                  {/* ── COMPLIANCE TAB ── */}
+                  {detailTab === 'compliance' && (
+                    <motion.div key="compliance" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+                      transition={{ duration: 0.1 }} className="space-y-3">
+                      {Object.entries(FW_CONFIG).map(([key, cfg]) => {
+                        const items = selected.compliance[key as keyof typeof selected.compliance]
+                        if (items.length === 0) return null
+                        return (
+                          <div key={key} className="rounded border border-[#1a1a1a]">
+                            <div className="px-3 py-1.5 border-b border-[#1a1a1a] bg-[#000] flex items-center gap-1.5">
+                              <div className={`w-1.5 h-1.5 rounded-full ${cfg.dotColor}`} />
+                              <span className={`font-terminal text-[8px] ${cfg.color} tracking-widest`}>{cfg.label}</span>
+                              <span className="font-terminal text-[8px] text-[#3f3f46]">{items.length} violations</span>
+                            </div>
+                            <div className="divide-y divide-[#0f0f0f]">
+                              {items.map((item, i) => (
+                                <div key={i} className="px-3 py-2">
+                                  <div className="flex items-center gap-2 mb-0.5">
+                                    <span className={`font-terminal text-[10px] font-medium ${cfg.color}`}>
+                                      {item.control || item.section || item.criteria}
+                                    </span>
+                                    <span className="font-terminal text-[9px] text-[#71717a]">{item.title}</span>
+                                  </div>
+                                  <div className="font-terminal text-[9px] text-[#52525b]">{item.detail}</div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )
+                      })}
+                      {Object.entries(FW_CONFIG).every(([key]) =>
+                        selected.compliance[key as keyof typeof selected.compliance].length === 0
+                      ) && (
+                        <div className="py-8 text-center font-terminal text-[10px] text-[#52525b]">
+                          No compliance mappings for this vulnerability
+                        </div>
+                      )}
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+            </>
+          ) : (
+            <div className="flex-1 flex items-center justify-center">
+              <span className="font-terminal text-[10px] text-[#52525b]">select a finding</span>
+            </div>
+          )}
+        </div>
+
+        {/* ── RIGHT: Compliance overview ──────────────────────────────────── */}
+        <div className="w-64 shrink-0 flex flex-col overflow-hidden">
+          <div className="h-7 shrink-0 bg-[#000] border-b border-[#1a1a1a] flex items-center px-3">
+            <span className="font-terminal text-[8px] text-[#52525b] tracking-widest">COMPLIANCE OVERVIEW</span>
+          </div>
+
+          <div className="flex-1 overflow-y-auto">
+            {/* Framework summary cards */}
+            {Object.entries(FW_CONFIG).map(([key, cfg]) => {
+              const fw = data.compliance[key as keyof typeof data.compliance]
+              const violations = key === 'iso27001'
+                ? (fw as ComplianceSummary['iso27001']).controls_violated
+                : key === 'hipaa'
+                  ? (fw as ComplianceSummary['hipaa']).sections_violated
+                  : (fw as ComplianceSummary['soc2']).criteria_violated
+              const controls = key === 'iso27001'
+                ? (fw as ComplianceSummary['iso27001']).controls
+                : key === 'hipaa'
+                  ? (fw as ComplianceSummary['hipaa']).sections
+                  : (fw as ComplianceSummary['soc2']).criteria
+
+              return (
+                <div key={key} className="border-b border-[#1a1a1a]">
+                  <div className="px-3 py-2.5 flex items-center justify-between">
+                    <div className="flex items-center gap-1.5">
+                      <div className={`w-1.5 h-1.5 rounded-full ${cfg.dotColor}`} />
+                      <span className={`font-terminal text-[10px] ${cfg.color}`}>{cfg.label}</span>
+                    </div>
+                    <span className={`font-terminal text-sm font-bold ${violations > 0 ? cfg.color : 'text-green-400'}`}>
+                      {violations}
+                    </span>
+                  </div>
+
+                  {violations > 0 && (
+                    <div className="px-3 pb-2.5 space-y-1">
+                      {controls.map((controlId: string) => {
+                        // Find findings that reference this control
+                        const relatedFindings = data.findings.filter(f => {
+                          const items = f.compliance[key as keyof typeof f.compliance]
+                          return items.some((item: ComplianceItem) =>
+                            (item.control || item.section || item.criteria) === controlId
                           )
-                        })}
-                      </div>
+                        })
+
+                        return (
+                          <div key={controlId}
+                            className="px-2 py-1.5 rounded bg-[#060606] border border-[#141414] hover:border-[#1a1a1a] transition-colors">
+                            <span className={`font-terminal text-[9px] ${cfg.color}`}>{controlId}</span>
+                            <div className="flex flex-wrap gap-1 mt-1">
+                              {relatedFindings.map(f => (
+                                <button key={f.id}
+                                  onClick={() => { setSelected(f); setDetailTab('compliance') }}
+                                  className={`font-terminal text-[7px] px-1 py-px rounded ${SEV_BADGE[f.severity] ?? SEV_BADGE.low} border cursor-pointer hover:opacity-80 transition-opacity`}>
+                                  {f.id}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )
+                      })}
                     </div>
                   )}
                 </div>
               )
             })}
-          </div>
-        )}
 
-        {/* Footer */}
-        <div className="text-center border-t border-[#1a1a1a] mt-8 pt-4">
-          <span className="font-terminal text-[10px] text-[#27272a]">
-            PHANTOM v0.1.0 — Automated Security Assessment
-          </span>
+            {/* Scan metadata */}
+            <div className="px-3 py-3 space-y-2">
+              <div className="font-terminal text-[8px] text-[#3f3f46] tracking-widest">SCAN INFO</div>
+              <div className="space-y-1.5">
+                {[
+                  { label: 'FINDINGS', value: String(data.totalFindings), color: 'text-[#a1a1aa]' },
+                  { label: 'CVE REFS', value: String(data.totalCVEs), color: 'text-cyan-400' },
+                  { label: 'SCAN ID', value: data.scanId, color: 'text-[#52525b]' },
+                  { label: 'DATE', value: data.completedAt ? new Date(data.completedAt).toLocaleDateString() : '—', color: 'text-[#52525b]' },
+                ].map(row => (
+                  <div key={row.label} className="flex items-center justify-between">
+                    <span className="font-terminal text-[8px] text-[#3f3f46]">{row.label}</span>
+                    <span className={`font-terminal text-[9px] ${row.color}`}>{row.value}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </div>

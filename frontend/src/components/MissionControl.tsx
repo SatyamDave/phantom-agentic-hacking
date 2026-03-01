@@ -206,6 +206,60 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
       }))
   }, [events])
 
+  // === Agentic: Strategy planner events ===
+  const strategyPlan = useMemo(() => {
+    const planEvents = events.filter((e: ScanEvent) => e.type === 'strategy_planned')
+    return planEvents.length > 0 ? planEvents[planEvents.length - 1].payload : null
+  }, [events])
+
+  const strategyReasoning = useMemo(() => {
+    return events
+      .filter((e: ScanEvent) => e.type === 'strategy_reasoning')
+      .map((e: ScanEvent) => ({
+        analyzer: e.payload?.analyzer || '',
+        priority: e.payload?.priority || 99,
+        reasoning: e.payload?.reasoning || '',
+      }))
+  }, [events])
+
+  // === Agentic: Exploit chain events ===
+  const chainEvents = useMemo(() => {
+    const chains: Record<string, { name: string; steps: any[]; success?: boolean; impact?: string }> = {}
+    events.forEach((e: ScanEvent) => {
+      if (e.type === 'chain_started') {
+        chains[e.payload?.chain_name] = {
+          name: e.payload?.chain_name, steps: [], impact: e.payload?.impact,
+        }
+      } else if (e.type === 'chain_step' && chains[e.payload?.chain_name]) {
+        chains[e.payload?.chain_name].steps.push(e.payload)
+      } else if (e.type === 'chain_complete' && chains[e.payload?.chain_name]) {
+        chains[e.payload?.chain_name].success = e.payload?.success
+      }
+    })
+    return Object.values(chains)
+  }, [events])
+
+  // === Agentic: Verification results ===
+  const verificationResults = useMemo(() => {
+    return events
+      .filter((e: ScanEvent) => e.type === 'verification_result')
+      .map((e: ScanEvent) => e.payload)
+  }, [events])
+
+  // === Agentic: WAF events ===
+  const wafEvents = useMemo(() => {
+    return events
+      .filter((e: ScanEvent) => e.type === 'waf_detected' || e.type === 'waf_bypass_attempt')
+      .map((e: ScanEvent) => ({ type: e.type, ...e.payload, timestamp: e.timestamp }))
+  }, [events])
+
+  // === Agentic: Intel shared events ===
+  const intelEvents = useMemo(() => {
+    return events
+      .filter((e: ScanEvent) => e.type === 'intel_shared' || e.type === 'intel_consumed')
+      .map((e: ScanEvent) => ({ type: e.type, ...e.payload, timestamp: e.timestamp }))
+  }, [events])
+
   // === NEW: Security posture from recon_summary ===
   const securityPosture = useMemo(() => {
     if (!reconSummary?.securityHeaders) return null
@@ -590,6 +644,36 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
           {/* === WAR ROOM VIEW === */}
           {centerView === 'warroom' && (
             <div className="flex-1 overflow-y-auto p-3 space-y-3">
+              {/* Strategy Panel (Feature 1) */}
+              {strategyPlan && (
+                <div className="p-3 rounded bg-[#0e0e0e] border border-[#1a1a1a]">
+                  <div className="font-terminal text-[10px] text-[#a1a1aa] mb-2 tracking-widest flex items-center gap-2">
+                    STRATEGY
+                    <span className="text-[#52525b]">
+                      {strategyPlan.analyzers?.length || 0} selected · {strategyPlan.skipped?.length || 0} skipped
+                    </span>
+                  </div>
+                  <div className="space-y-1">
+                    {strategyReasoning.sort((a: any, b: any) => a.priority - b.priority).map((s: any, i: number) => (
+                      <div key={i} className="flex items-center gap-2 px-2 py-1 rounded bg-[#0a0a0a] border border-[#141414]">
+                        <span className="font-terminal text-[9px] text-cyan-400 w-4">P{s.priority}</span>
+                        <span className="font-terminal text-[10px] w-20 truncate" style={{ color: ANALYZER_CONFIG[s.analyzer]?.color || '#a1a1aa' }}>
+                          {s.analyzer}
+                        </span>
+                        <span className="font-terminal text-[8px] text-[#71717a] flex-1 truncate">{s.reasoning}</span>
+                      </div>
+                    ))}
+                    {strategyPlan.skipped?.map((s: any, i: number) => (
+                      <div key={`skip-${i}`} className="flex items-center gap-2 px-2 py-1 rounded bg-[#0a0a0a] border border-[#141414] opacity-40">
+                        <span className="font-terminal text-[9px] text-[#52525b] w-4">--</span>
+                        <span className="font-terminal text-[10px] w-20 truncate text-[#52525b]">{s.name}</span>
+                        <span className="font-terminal text-[8px] text-[#3f3f46] flex-1 truncate">{s.reason}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Agent War Room Grid */}
               <div>
                 <div className="font-terminal text-[10px] text-[#a1a1aa] mb-2 tracking-widest flex items-center gap-2">
@@ -707,6 +791,47 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
                   ))}
                 </div>
               </div>
+
+              {/* Exploit Chains (Feature 2) */}
+              {chainEvents.length > 0 && (
+                <div className="p-3 rounded bg-[#0e0e0e] border border-[#1a1a1a]">
+                  <div className="font-terminal text-[10px] text-[#a1a1aa] mb-2 tracking-widest">EXPLOIT CHAINS</div>
+                  <div className="space-y-2">
+                    {chainEvents.map((chain, i) => (
+                      <div key={i} className={`p-2 rounded border ${chain.success ? 'border-red-500/30 bg-red-500/5' : 'border-[#1a1a1a]'}`}>
+                        <div className="flex items-center gap-2 mb-1.5">
+                          <span className={`font-terminal text-[10px] font-bold ${chain.success ? 'text-red-400' : 'text-[#71717a]'}`}>
+                            {chain.name}
+                          </span>
+                          <span className={`font-terminal text-[8px] px-1.5 py-0.5 rounded ${
+                            chain.success === undefined ? 'bg-amber-500/10 text-amber-400' :
+                            chain.success ? 'bg-red-500/10 text-red-400' : 'bg-[#1a1a1a] text-[#52525b]'
+                          }`}>
+                            {chain.success === undefined ? 'IN PROGRESS' : chain.success ? 'CHAINED' : 'FAILED'}
+                          </span>
+                        </div>
+                        <div className="space-y-1 pl-2 border-l border-[#1a1a1a]">
+                          {chain.steps.map((step: any, j: number) => (
+                            <div key={j} className="flex items-center gap-1.5">
+                              <div className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                step.status === 'success' ? 'bg-green-500' :
+                                step.status === 'failed' ? 'bg-red-500' :
+                                'bg-amber-500 animate-pulse'
+                              }`} />
+                              <span className="font-terminal text-[9px] text-[#a1a1aa]">
+                                Step {j + 1}: {step.action?.slice(0, 60) || 'executing...'}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                        {chain.impact && (
+                          <div className="font-terminal text-[8px] text-[#52525b] mt-1 pl-2">{chain.impact}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Claude Reasoning Feed */}
               {claudeReasoning.length > 0 && (
@@ -834,13 +959,35 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
                       messageType: r.phase,
                       timestamp: r.timestamp,
                     })),
+                    // WAF events (Feature 3)
+                    ...wafEvents.map(w => ({
+                      type: 'waf' as const,
+                      agent: w.category || 'WAF',
+                      text: w.type === 'waf_detected'
+                        ? `WAF detected on ${w.endpoint} (${w.method})`
+                        : `Bypass ${w.technique}: ${w.success ? 'SUCCESS' : 'blocked'} (HTTP ${w.status})`,
+                      messageType: w.success ? 'bypass_success' : 'waf',
+                      timestamp: w.timestamp,
+                    })),
+                    // Intel events (Feature 6)
+                    ...intelEvents.map(ie => ({
+                      type: 'intel' as const,
+                      agent: ie.from || ie.consumer || 'Intel',
+                      text: ie.type === 'intel_shared'
+                        ? `INTEL: ${ie.from} shared ${ie.type === 'intel_shared' ? (ie.data?.type || ie.intel_type || 'data') : 'intel'} — ${JSON.stringify(ie.data?.data || ie.data || '').slice(0, 80)}`
+                        : `Consumed ${ie.intel_type} intel (${ie.count} items)`,
+                      messageType: 'intel',
+                      timestamp: ie.timestamp,
+                    })),
                   ].sort((a, b) => a.timestamp - b.timestamp)
 
                   return allActivity.slice(-80).map((item, i) => {
-                    const agentColor = getAgentColor(item.agent)
+                    const agentColor = item.type === 'intel' ? '#c084fc' : item.type === 'waf' ? '#fb923c' : getAgentColor(item.agent)
                     const isVuln = /critical|high|confirmed|vulnerable/i.test(item.text)
                     const isError = /error|fail|exception/i.test(item.text)
                     const isSuccess = /complete|success|done|finished/i.test(item.text)
+                    const isIntel = item.type === 'intel'
+                    const isWaf = item.type === 'waf'
 
                     return (
                       <motion.div
@@ -849,6 +996,8 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
                         animate={{ opacity: 1, x: 0 }}
                         transition={{ duration: 0.15 }}
                         className={`flex items-start gap-2 px-2 py-1.5 rounded ${
+                          isIntel ? 'bg-purple-500/5 border border-purple-500/20' :
+                          isWaf ? 'bg-orange-500/5 border border-orange-500/15' :
                           isVuln ? 'bg-red-500/5 border border-red-500/20' :
                           isError ? 'bg-orange-500/5 border border-orange-500/10' :
                           isSuccess ? 'bg-green-500/5 border border-green-500/10' :
@@ -865,18 +1014,24 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
 
                         {/* Type badge */}
                         <span className={`font-terminal text-[7px] px-1 py-px rounded shrink-0 ${
+                          item.type === 'intel' ? 'bg-purple-500/10 text-purple-400' :
+                          item.type === 'waf' ? 'bg-orange-500/10 text-orange-400' :
                           item.type === 'reasoning' ? 'bg-blue-500/10 text-blue-400' :
                           item.type === 'thought' ? 'bg-purple-500/10 text-purple-400' :
                           item.messageType === 'response' ? 'bg-green-500/10 text-green-400' :
                           'bg-[#1a1a1a] text-[#52525b]'
                         }`}>
-                          {item.type === 'reasoning' ? 'AI' :
+                          {item.type === 'intel' ? 'INTEL' :
+                           item.type === 'waf' ? 'WAF' :
+                           item.type === 'reasoning' ? 'AI' :
                            item.type === 'thought' ? 'SYS' :
                            item.messageType === 'response' ? 'RES' : 'REQ'}
                         </span>
 
                         {/* Message */}
                         <span className={`font-terminal text-[9px] leading-relaxed flex-1 ${
+                          isIntel ? 'text-purple-300' :
+                          isWaf ? 'text-orange-300' :
                           isVuln ? 'text-red-300' :
                           isError ? 'text-orange-300' :
                           isSuccess ? 'text-green-300' :
@@ -966,9 +1121,25 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
                       {vuln.proof ? vuln.proof.slice(0, 90) + (vuln.proof.length > 90 ? '...' : '') : ''}
                     </div>
                     <div className="mt-1.5 flex items-center justify-between">
-                      {vuln.cwe && (
-                        <span className="font-terminal text-[9px] text-[#52525b] border border-[#1a1a1a] px-1 rounded">{vuln.cwe}</span>
-                      )}
+                      <div className="flex items-center gap-1">
+                        {vuln.cwe && (
+                          <span className="font-terminal text-[9px] text-[#52525b] border border-[#1a1a1a] px-1 rounded">{vuln.cwe}</span>
+                        )}
+                        {/* Verification badge (Feature 5) */}
+                        {(() => {
+                          const vr = verificationResults.find((r: any) => r.vuln_index === vulns.length - 1 - i)
+                          if (vr?.confidence === 'double-verified') {
+                            return <span className="font-terminal text-[8px] px-1 py-px rounded bg-green-500/10 text-green-400 border border-green-500/20">VERIFIED</span>
+                          } else if (vr?.confidence === 'single-verified') {
+                            return <span className="font-terminal text-[8px] px-1 py-px rounded bg-amber-500/10 text-amber-400 border border-amber-500/20">PARTIAL</span>
+                          }
+                          return vuln.verification === 'double-verified'
+                            ? <span className="font-terminal text-[8px] px-1 py-px rounded bg-green-500/10 text-green-400 border border-green-500/20">VERIFIED</span>
+                            : vuln.verification === 'single-verified'
+                            ? <span className="font-terminal text-[8px] px-1 py-px rounded bg-amber-500/10 text-amber-400 border border-amber-500/20">PARTIAL</span>
+                            : null
+                        })()}
+                      </div>
                       <span className="font-terminal text-[9px] text-[#52525b]">{vuln.payload ? String(vuln.payload).slice(0, 20) : ''}</span>
                     </div>
                   </div>

@@ -599,11 +599,162 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
             if probe_tasks:
                 await asyncio.gather(*probe_tasks, return_exceptions=True)
 
+        # Phase 3: JS route discovery and form submission (Feature 4)
+        await asyncio.gather(
+            _discover_js_routes(client, url, scan_id, surface),
+            _submit_forms(client, url, scan_id, surface),
+            return_exceptions=True,
+        )
+
     await emit_scan_event(scan_id, "agent_thought", {
         "thought": f"HTTP crawl complete: {len(surface.endpoints)} endpoints found"
     }, time.time() * 1000)
 
     return surface
+
+
+async def _discover_js_routes(client: httpx.AsyncClient, target_url: str, scan_id: str, surface: AttackSurface):
+    """Feature 4: Parse JS files for route definitions to discover hidden endpoints."""
+    # Collect JS file URLs from discovered endpoints
+    js_urls = set()
+    base = urlparse(target_url)
+
+    # Fetch the main page to find script tags
+    try:
+        resp = await client.get(target_url, timeout=10)
+        body = resp.text
+        # Find script src attributes
+        script_srcs = re.findall(r'<script[^>]*src=["\']([^"\']+)["\']', body, re.I)
+        for src in script_srcs:
+            if src.endswith('.js') or '.js?' in src:
+                full_url = urljoin(target_url, src)
+                if urlparse(full_url).hostname == base.hostname:
+                    js_urls.add(full_url)
+    except Exception:
+        pass
+
+    if not js_urls:
+        return
+
+    await emit_scan_event(scan_id, "browser_action", {
+        "action": "js_scan_started", "target": target_url, "result": f"Found {len(js_urls)} JS files"
+    }, time.time() * 1000)
+
+    route_patterns = [
+        r'["\'](/api/[^"\'\\]+)["\']',
+        r'["\'](/v\d+/[^"\'\\]+)["\']',
+        r'path:\s*["\']([^"\']+)["\']',
+        r'Route\s+path=["\']([^"\']+)["\']',
+        r'router\.(get|post|put|delete|patch)\(["\']([^"\']+)["\']',
+        r'fetch\(["\']([^"\']+)["\']',
+        r'axios\.(get|post|put|delete)\(["\']([^"\']+)["\']',
+    ]
+
+    discovered = 0
+    for js_url in list(js_urls)[:5]:  # Cap at 5 JS files
+        try:
+            js_resp = await client.get(js_url, timeout=10)
+            if len(js_resp.text) > 50000:  # Cap at 50KB
+                js_text = js_resp.text[:50000]
+            else:
+                js_text = js_resp.text
+
+            for pattern in route_patterns:
+                matches = re.findall(pattern, js_text)
+                for match in matches:
+                    # Handle tuple results from groups
+                    route = match[-1] if isinstance(match, tuple) else match
+                    if not route or not route.startswith('/'):
+                        continue
+                    # Skip static assets
+                    if any(route.endswith(ext) for ext in ('.js', '.css', '.png', '.jpg', '.svg', '.ico')):
+                        continue
+
+                    ep = {"path": route, "method": "GET", "params": [], "source": "js_analysis"}
+                    if surface.add_endpoint(ep):
+                        discovered += 1
+                        await emit_scan_event(scan_id, "endpoint_discovered", {
+                            "path": route, "method": "GET", "status": "discovered", "source": "js_analysis",
+                        }, time.time() * 1000)
+                        await emit_scan_event(scan_id, "browser_action", {
+                            "action": "js_route_found", "target": route,
+                            "result": f"Found in {urlparse(js_url).path}"
+                        }, time.time() * 1000)
+        except Exception:
+            continue
+
+    if discovered:
+        await emit_scan_event(scan_id, "agent_thought", {
+            "thought": f"JS analysis discovered {discovered} additional routes"
+        }, time.time() * 1000)
+
+
+async def _submit_forms(client: httpx.AsyncClient, target_url: str, scan_id: str, surface: AttackSurface):
+    """Feature 4: Submit discovered forms with test data to find post-submission endpoints."""
+    for form in surface.forms[:10]:  # Cap at 10 forms
+        action = form.get("action", "")
+        fields = form.get("fields", [])
+        if not action or not fields:
+            continue
+
+        full_url = action if action.startswith("http") else urljoin(target_url, action)
+        method = form.get("method", "POST").upper()
+
+        # Build test data
+        test_data = {}
+        for f in fields:
+            fname = f.get("name", "") if isinstance(f, dict) else str(f)
+            ftype = (f.get("type", "text") if isinstance(f, dict) else "text").lower()
+            if "email" in fname.lower():
+                test_data[fname] = "test@example.com"
+            elif "pass" in fname.lower():
+                test_data[fname] = "TestPass123"
+            elif "name" in fname.lower():
+                test_data[fname] = "TestUser"
+            elif ftype == "number":
+                test_data[fname] = "1"
+            else:
+                test_data[fname] = "test"
+
+        try:
+            if method == "POST":
+                resp = await client.post(full_url, data=test_data, timeout=10)
+            else:
+                resp = await client.get(full_url, params=test_data, timeout=10)
+
+            await emit_scan_event(scan_id, "browser_action", {
+                "action": "form_submitted", "target": action,
+                "result": f"HTTP {resp.status_code}"
+            }, time.time() * 1000)
+
+            # Check for redirects to new endpoints
+            if resp.status_code in (301, 302, 303, 307):
+                location = resp.headers.get("location", "")
+                if location:
+                    loc_parsed = urlparse(urljoin(full_url, location))
+                    ep = {"path": loc_parsed.path, "method": "GET", "params": [], "source": "form_redirect"}
+                    if surface.add_endpoint(ep):
+                        await emit_scan_event(scan_id, "endpoint_discovered", {
+                            "path": loc_parsed.path, "method": "GET",
+                            "status": "discovered", "source": "form_redirect",
+                        }, time.time() * 1000)
+
+            # Check response body for new links
+            if resp.status_code == 200:
+                new_links = re.findall(r'href=["\']([^"\'#]+)["\']', resp.text)
+                base = urlparse(target_url)
+                for link in new_links[:20]:
+                    link_url = urljoin(full_url, link)
+                    link_parsed = urlparse(link_url)
+                    if link_parsed.hostname == base.hostname:
+                        ep = {"path": link_parsed.path, "method": "GET", "params": [], "source": "form_follow"}
+                        if surface.add_endpoint(ep):
+                            await emit_scan_event(scan_id, "endpoint_discovered", {
+                                "path": link_parsed.path, "method": "GET",
+                                "status": "discovered", "source": "form_follow",
+                            }, time.time() * 1000)
+        except Exception:
+            continue
 
 
 async def _probe_path(client, base_url: str, path: str, surface: AttackSurface, scan_id: str):

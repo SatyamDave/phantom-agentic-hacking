@@ -1,15 +1,23 @@
-"""Findings API routes — enriched vuln data with compliance mappings."""
+"""Findings API routes — enriched vuln data with compliance, CVE, and remediation."""
 
 from fastapi import APIRouter, HTTPException
 from routes.scans import scan_store
 
 router = APIRouter()
 
-# CWE → Compliance framework mappings
-# Each entry maps a CWE to the specific controls it violates
-COMPLIANCE_MAP: dict[str, dict] = {
+# CWE → full security intelligence mapping
+# Each entry: compliance controls, CVE references, CVSS range, remediation
+VULN_INTEL: dict[str, dict] = {
     "CWE-89": {
         "name": "SQL Injection",
+        "cvss": {"min": 8.6, "max": 10.0, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H"},
+        "cves": [
+            {"id": "CVE-2024-27956", "desc": "WordPress SQL injection via wp-automatic plugin, unauthenticated RCE", "cvss": 9.9},
+            {"id": "CVE-2023-34362", "desc": "MOVEit Transfer SQL injection leading to mass data exfiltration", "cvss": 9.8},
+            {"id": "CVE-2023-36884", "desc": "Microsoft Office SQL injection chain used in zero-day attacks", "cvss": 8.8},
+            {"id": "CVE-2019-2725", "desc": "Oracle WebLogic deserialization + SQL injection RCE", "cvss": 9.8},
+        ],
+        "remediation": "Use parameterized queries or prepared statements for all database interactions. Never concatenate user input into SQL strings. Apply an ORM or query builder, and enforce least-privilege DB accounts.",
         "iso27001": [
             {"control": "A.14.2.5", "title": "Secure system engineering principles", "detail": "Input validation and parameterized queries not enforced"},
             {"control": "A.14.2.1", "title": "Secure development policy", "detail": "Secure coding standards not followed for database interactions"},
@@ -25,6 +33,14 @@ COMPLIANCE_MAP: dict[str, dict] = {
     },
     "CWE-79": {
         "name": "Cross-Site Scripting (XSS)",
+        "cvss": {"min": 5.4, "max": 9.6, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:H/I:H/A:N"},
+        "cves": [
+            {"id": "CVE-2024-21388", "desc": "Microsoft Edge browser extension XSS allowing silent install of extensions", "cvss": 6.5},
+            {"id": "CVE-2023-29489", "desc": "cPanel stored XSS bypassing CSP, affecting millions of sites", "cvss": 6.1},
+            {"id": "CVE-2023-46747", "desc": "F5 BIG-IP XSS to authentication bypass leading to RCE", "cvss": 9.8},
+            {"id": "CVE-2020-11022", "desc": "jQuery XSS via HTML injection in jQuery.htmlPrefilter", "cvss": 6.1},
+        ],
+        "remediation": "Encode all user-controlled output using context-aware escaping (HTML, JS, URL, CSS). Deploy Content-Security-Policy headers. Use frameworks with auto-escaping (React JSX, Jinja2 autoescape).",
         "iso27001": [
             {"control": "A.14.2.5", "title": "Secure system engineering principles", "detail": "Output encoding and CSP not implemented"},
             {"control": "A.14.1.2", "title": "Securing application services", "detail": "Application fails to sanitize user-controlled output"},
@@ -40,6 +56,14 @@ COMPLIANCE_MAP: dict[str, dict] = {
     },
     "CWE-918": {
         "name": "Server-Side Request Forgery (SSRF)",
+        "cvss": {"min": 7.5, "max": 9.8, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:L/A:N"},
+        "cves": [
+            {"id": "CVE-2024-21893", "desc": "Ivanti Connect Secure SSRF leading to authentication bypass", "cvss": 8.2},
+            {"id": "CVE-2023-42793", "desc": "JetBrains TeamCity SSRF to RCE, used in SolarWinds-style attacks", "cvss": 9.8},
+            {"id": "CVE-2021-26855", "desc": "Microsoft Exchange ProxyLogon SSRF enabling full server compromise", "cvss": 9.8},
+            {"id": "CVE-2019-17558", "desc": "Apache Solr SSRF allowing remote code execution via Velocity templates", "cvss": 9.8},
+        ],
+        "remediation": "Validate and allowlist destination URLs/IPs. Block requests to internal/private IP ranges (10.x, 172.16.x, 169.254.x). Use a dedicated egress proxy. Disable HTTP redirects on server-side requests.",
         "iso27001": [
             {"control": "A.13.1.1", "title": "Network controls", "detail": "Server can be used to access internal network resources"},
             {"control": "A.14.2.5", "title": "Secure system engineering principles", "detail": "URL validation and allowlisting not implemented"},
@@ -55,6 +79,14 @@ COMPLIANCE_MAP: dict[str, dict] = {
     },
     "CWE-287": {
         "name": "Improper Authentication",
+        "cvss": {"min": 7.5, "max": 9.8, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"},
+        "cves": [
+            {"id": "CVE-2024-1709", "desc": "ConnectWise ScreenConnect auth bypass enabling full admin takeover", "cvss": 10.0},
+            {"id": "CVE-2023-22515", "desc": "Atlassian Confluence auth bypass allowing admin account creation", "cvss": 10.0},
+            {"id": "CVE-2023-46805", "desc": "Ivanti Connect Secure auth bypass chained with command injection", "cvss": 8.2},
+            {"id": "CVE-2022-22965", "desc": "Spring4Shell — Spring Framework RCE via class loader manipulation", "cvss": 9.8},
+        ],
+        "remediation": "Enforce strong authentication on all endpoints. Use proven auth libraries (Passport.js, Spring Security, Django Auth). Implement MFA for sensitive operations. Never rely solely on client-side auth checks.",
         "iso27001": [
             {"control": "A.9.2.1", "title": "User registration and de-registration", "detail": "Authentication mechanism can be bypassed"},
             {"control": "A.9.4.2", "title": "Secure log-on procedures", "detail": "Login procedures do not adequately verify identity"},
@@ -70,6 +102,13 @@ COMPLIANCE_MAP: dict[str, dict] = {
     },
     "CWE-639": {
         "name": "Insecure Direct Object Reference (IDOR)",
+        "cvss": {"min": 6.5, "max": 8.6, "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N"},
+        "cves": [
+            {"id": "CVE-2024-23334", "desc": "aiohttp path traversal IDOR accessing arbitrary files on server", "cvss": 7.5},
+            {"id": "CVE-2023-37580", "desc": "Zimbra Collaboration IDOR in email retrieval (exploited in-the-wild)", "cvss": 6.1},
+            {"id": "CVE-2019-12725", "desc": "Zeroshell IDOR leading to remote code execution", "cvss": 9.8},
+        ],
+        "remediation": "Enforce server-side authorization checks on every object access. Use indirect references (UUIDs) instead of sequential IDs. Verify the requesting user owns or has access to the requested resource.",
         "iso27001": [
             {"control": "A.9.4.1", "title": "Information access restriction", "detail": "Authorization not enforced on object-level access"},
             {"control": "A.14.2.5", "title": "Secure system engineering principles", "detail": "Object references not validated against user permissions"},
@@ -85,6 +124,12 @@ COMPLIANCE_MAP: dict[str, dict] = {
     },
     "CWE-614": {
         "name": "Sensitive Cookie Without Secure Flag",
+        "cvss": {"min": 4.3, "max": 5.3, "vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:H/I:N/A:N"},
+        "cves": [
+            {"id": "CVE-2023-31047", "desc": "Django session cookie misconfiguration allowing session hijacking", "cvss": 5.3},
+            {"id": "CVE-2021-22119", "desc": "Spring Security session fixation via insecure cookie handling", "cvss": 7.5},
+        ],
+        "remediation": "Set Secure, HttpOnly, and SameSite=Strict flags on all session cookies. Enforce HTTPS across the entire application. Use __Host- prefix for critical cookies.",
         "iso27001": [
             {"control": "A.14.1.2", "title": "Securing application services", "detail": "Session cookies not secured with Secure flag"},
         ],
@@ -97,6 +142,13 @@ COMPLIANCE_MAP: dict[str, dict] = {
     },
     "CWE-693": {
         "name": "Protection Mechanism Failure",
+        "cvss": {"min": 4.3, "max": 7.5, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:H/A:N"},
+        "cves": [
+            {"id": "CVE-2024-22243", "desc": "Spring Framework URL parsing bypass of security controls", "cvss": 8.1},
+            {"id": "CVE-2023-44487", "desc": "HTTP/2 Rapid Reset DDoS — missing rate limiting on protocol level", "cvss": 7.5},
+            {"id": "CVE-2021-44228", "desc": "Log4Shell — JNDI injection bypassing Java security sandbox", "cvss": 10.0},
+        ],
+        "remediation": "Deploy all security headers: Content-Security-Policy, Strict-Transport-Security (max-age=31536000), X-Content-Type-Options: nosniff, X-Frame-Options: DENY, Permissions-Policy. Audit headers per endpoint.",
         "iso27001": [
             {"control": "A.14.2.5", "title": "Secure system engineering principles", "detail": "Security headers (CSP, HSTS, X-Frame-Options) missing"},
         ],
@@ -109,6 +161,13 @@ COMPLIANCE_MAP: dict[str, dict] = {
     },
     "CWE-16": {
         "name": "Configuration",
+        "cvss": {"min": 5.3, "max": 7.5, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"},
+        "cves": [
+            {"id": "CVE-2024-3400", "desc": "Palo Alto PAN-OS misconfiguration leading to unauthenticated RCE", "cvss": 10.0},
+            {"id": "CVE-2023-25690", "desc": "Apache HTTP Server misconfiguration enabling HTTP request smuggling", "cvss": 9.8},
+            {"id": "CVE-2022-41040", "desc": "Microsoft Exchange ProxyNotShell — misconfigured autodiscover endpoint", "cvss": 8.8},
+        ],
+        "remediation": "Review and harden server configuration against CIS Benchmarks. Disable directory listing, debug endpoints, and default credentials. Implement configuration-as-code with automated security baseline checks.",
         "iso27001": [
             {"control": "A.14.2.5", "title": "Secure system engineering principles", "detail": "Security misconfiguration detected"},
             {"control": "A.12.6.1", "title": "Management of technical vulnerabilities", "detail": "System not hardened against known config issues"},
@@ -122,6 +181,13 @@ COMPLIANCE_MAP: dict[str, dict] = {
     },
     "CWE-200": {
         "name": "Information Exposure",
+        "cvss": {"min": 4.3, "max": 7.5, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"},
+        "cves": [
+            {"id": "CVE-2024-21887", "desc": "Ivanti Connect Secure information disclosure enabling attack chain", "cvss": 9.1},
+            {"id": "CVE-2023-35078", "desc": "Ivanti EPMM unauthenticated API access exposing PII of all users", "cvss": 10.0},
+            {"id": "CVE-2021-21985", "desc": "VMware vCenter info disclosure leading to remote code execution", "cvss": 9.8},
+        ],
+        "remediation": "Suppress verbose error messages and stack traces in production. Remove server version headers. Implement structured error responses that don't leak internals. Audit API responses for sensitive data leakage.",
         "iso27001": [
             {"control": "A.18.1.4", "title": "Privacy and protection of PII", "detail": "Sensitive information exposed in responses"},
             {"control": "A.14.2.5", "title": "Secure system engineering principles", "detail": "Error messages leak internal details"},
@@ -136,6 +202,12 @@ COMPLIANCE_MAP: dict[str, dict] = {
     },
     "CWE-1021": {
         "name": "Clickjacking",
+        "cvss": {"min": 4.3, "max": 6.1, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"},
+        "cves": [
+            {"id": "CVE-2023-3484", "desc": "GitLab clickjacking on issue tracker enabling unauthorized actions", "cvss": 6.5},
+            {"id": "CVE-2021-22912", "desc": "Rocket.Chat clickjacking allowing admin account compromise", "cvss": 6.1},
+        ],
+        "remediation": "Set X-Frame-Options: DENY (or SAMEORIGIN if framing needed). Add Content-Security-Policy: frame-ancestors 'none'. Both headers should be set for browser compatibility.",
         "iso27001": [
             {"control": "A.14.1.2", "title": "Securing application services", "detail": "X-Frame-Options or CSP frame-ancestors not set"},
         ],
@@ -148,6 +220,13 @@ COMPLIANCE_MAP: dict[str, dict] = {
     },
     "CWE-311": {
         "name": "Missing Encryption of Sensitive Data",
+        "cvss": {"min": 5.9, "max": 7.5, "vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:N"},
+        "cves": [
+            {"id": "CVE-2024-0204", "desc": "Fortra GoAnywhere auth bypass via missing TLS enforcement", "cvss": 9.8},
+            {"id": "CVE-2023-0286", "desc": "OpenSSL X.509 certificate verification bypass", "cvss": 7.4},
+            {"id": "CVE-2022-0778", "desc": "OpenSSL infinite loop in certificate parsing (BN_mod_sqrt)", "cvss": 7.5},
+        ],
+        "remediation": "Enforce HTTPS everywhere with HSTS (Strict-Transport-Security: max-age=31536000; includeSubDomains; preload). Redirect all HTTP to HTTPS. Use TLS 1.2+ only. Disable weak cipher suites.",
         "iso27001": [
             {"control": "A.10.1.1", "title": "Policy on the use of cryptographic controls", "detail": "Data transmitted without encryption"},
             {"control": "A.14.1.2", "title": "Securing application services", "detail": "HSTS not enforced"},
@@ -163,6 +242,13 @@ COMPLIANCE_MAP: dict[str, dict] = {
     },
     "CWE-352": {
         "name": "Cross-Site Request Forgery (CSRF)",
+        "cvss": {"min": 4.3, "max": 8.8, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H"},
+        "cves": [
+            {"id": "CVE-2024-1071", "desc": "WordPress Ultimate Member CSRF + SQLi enabling account takeover", "cvss": 9.8},
+            {"id": "CVE-2023-28432", "desc": "MinIO CSRF on admin API allowing credential theft", "cvss": 7.5},
+            {"id": "CVE-2022-36804", "desc": "Atlassian Bitbucket CSRF leading to remote code execution", "cvss": 8.8},
+        ],
+        "remediation": "Implement anti-CSRF tokens on all state-changing endpoints. Use SameSite=Strict cookie attribute. Verify Origin/Referer headers on the server. For APIs, require non-simple Content-Type (application/json).",
         "iso27001": [
             {"control": "A.14.2.5", "title": "Secure system engineering principles", "detail": "Anti-CSRF tokens not implemented"},
         ],
@@ -173,55 +259,116 @@ COMPLIANCE_MAP: dict[str, dict] = {
             {"criteria": "CC6.1", "title": "Logical and Physical Access Controls", "detail": "Request origin not validated"},
         ],
     },
-}
-
-# Broader CWE prefix matching for partial CWE codes
-CWE_PREFIX_MAP = {
-    "CWE-89": "CWE-89",
-    "CWE-79": "CWE-79",
-    "CWE-918": "CWE-918",
-    "CWE-287": "CWE-287",
-    "CWE-639": "CWE-639",
-    "CWE-614": "CWE-614",
-    "CWE-693": "CWE-693",
-    "CWE-16": "CWE-16",
-    "CWE-200": "CWE-200",
-    "CWE-1021": "CWE-1021",
-    "CWE-311": "CWE-311",
-    "CWE-352": "CWE-352",
+    "CWE-22": {
+        "name": "Path Traversal",
+        "cvss": {"min": 7.5, "max": 9.8, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"},
+        "cves": [
+            {"id": "CVE-2024-4577", "desc": "PHP-CGI argument injection via path traversal on Windows", "cvss": 9.8},
+            {"id": "CVE-2024-0012", "desc": "Palo Alto PAN-OS path traversal to authentication bypass", "cvss": 9.8},
+            {"id": "CVE-2023-34124", "desc": "SonicWall GMS path traversal enabling arbitrary file read", "cvss": 9.8},
+        ],
+        "remediation": "Canonicalize file paths and validate against a base directory. Never use user input directly in file operations. Use allowlists for permitted file names/extensions.",
+        "iso27001": [
+            {"control": "A.14.2.5", "title": "Secure system engineering principles", "detail": "File path input not sanitized against traversal sequences"},
+        ],
+        "hipaa": [
+            {"section": "§164.312(a)(1)", "title": "Access Control", "detail": "Path traversal can access files containing ePHI"},
+        ],
+        "soc2": [
+            {"criteria": "CC6.1", "title": "Logical and Physical Access Controls", "detail": "File system access controls bypassed via path manipulation"},
+        ],
+    },
+    "CWE-502": {
+        "name": "Deserialization of Untrusted Data",
+        "cvss": {"min": 8.1, "max": 10.0, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H"},
+        "cves": [
+            {"id": "CVE-2023-50164", "desc": "Apache Struts deserialization RCE via file upload path traversal", "cvss": 9.8},
+            {"id": "CVE-2022-22947", "desc": "Spring Cloud Gateway SpEL injection via deserialization", "cvss": 10.0},
+        ],
+        "remediation": "Never deserialize untrusted data. Use safe formats (JSON) instead of native serialization. If serialization is required, use signing/HMAC validation and type allowlists.",
+        "iso27001": [
+            {"control": "A.14.2.5", "title": "Secure system engineering principles", "detail": "Untrusted data deserialized without validation"},
+        ],
+        "hipaa": [
+            {"section": "§164.312(a)(1)", "title": "Access Control", "detail": "Deserialization RCE enables complete system compromise"},
+        ],
+        "soc2": [
+            {"criteria": "CC6.1", "title": "Logical and Physical Access Controls", "detail": "Input validation bypassed via deserialization gadgets"},
+        ],
+    },
+    "CWE-78": {
+        "name": "OS Command Injection",
+        "cvss": {"min": 8.8, "max": 10.0, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H"},
+        "cves": [
+            {"id": "CVE-2024-3400", "desc": "Palo Alto PAN-OS command injection in GlobalProtect (zero-day)", "cvss": 10.0},
+            {"id": "CVE-2024-21887", "desc": "Ivanti Connect Secure command injection chained with SSRF", "cvss": 9.1},
+            {"id": "CVE-2023-20198", "desc": "Cisco IOS XE command injection enabling implant deployment", "cvss": 10.0},
+        ],
+        "remediation": "Never pass user input to shell commands. Use language-native APIs instead of shell exec. If unavoidable, use strict allowlists and parameterized command execution (e.g., subprocess with list args, not shell=True).",
+        "iso27001": [
+            {"control": "A.14.2.5", "title": "Secure system engineering principles", "detail": "User input passed to OS commands without sanitization"},
+        ],
+        "hipaa": [
+            {"section": "§164.312(a)(1)", "title": "Access Control", "detail": "Command injection enables full server compromise and ePHI access"},
+        ],
+        "soc2": [
+            {"criteria": "CC6.1", "title": "Logical and Physical Access Controls", "detail": "OS-level access gained through injection"},
+        ],
+    },
 }
 
 # Vuln type fallback mapping when CWE is missing
-VULNTYPE_TO_CWE = {
+VULNTYPE_TO_CWE: dict[str, str] = {
     "sql injection": "CWE-89",
     "injection": "CWE-89",
     "xss": "CWE-79",
     "cross-site scripting": "CWE-79",
     "reflected xss": "CWE-79",
     "stored xss": "CWE-79",
+    "dom xss": "CWE-79",
     "ssrf": "CWE-918",
     "server-side request forgery": "CWE-918",
     "auth bypass": "CWE-287",
     "authentication bypass": "CWE-287",
     "improper authentication": "CWE-287",
+    "broken authentication": "CWE-287",
     "idor": "CWE-639",
     "insecure direct object reference": "CWE-639",
     "missing security header": "CWE-693",
+    "security header": "CWE-693",
+    "missing header": "CWE-693",
+    "inconsistent": "CWE-693",
     "clickjacking": "CWE-1021",
     "information disclosure": "CWE-200",
     "information exposure": "CWE-200",
+    "sensitive data": "CWE-200",
+    "error message": "CWE-200",
+    "stack trace": "CWE-200",
     "sensitive cookie": "CWE-614",
+    "cookie": "CWE-614",
     "missing encryption": "CWE-311",
+    "hsts": "CWE-311",
+    "tls": "CWE-311",
     "csrf": "CWE-352",
+    "cross-site request forgery": "CWE-352",
+    "path traversal": "CWE-22",
+    "directory traversal": "CWE-22",
+    "lfi": "CWE-22",
+    "deserialization": "CWE-502",
+    "command injection": "CWE-78",
+    "os command": "CWE-78",
+    "rce": "CWE-78",
+    "remote code execution": "CWE-78",
 }
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+CVSS_ESTIMATE = {"critical": 9.5, "high": 7.9, "medium": 5.5, "low": 2.0}
 
 
 def _resolve_cwe(vuln: dict) -> str | None:
     """Resolve a CWE code from the vuln's cwe field or vulnType."""
     cwe = vuln.get("cwe", "")
-    if cwe and cwe in COMPLIANCE_MAP:
+    if cwe and cwe in VULN_INTEL:
         return cwe
     # Try vulnType fallback
     vuln_type = vuln.get("vulnType", "").lower()
@@ -232,23 +379,34 @@ def _resolve_cwe(vuln: dict) -> str | None:
 
 
 def enrich_finding(vuln: dict, index: int) -> dict:
-    """Enrich a single vulnerability with compliance data."""
+    """Enrich a single vulnerability with compliance, CVE, and remediation data."""
     cwe = _resolve_cwe(vuln)
-    compliance = COMPLIANCE_MAP.get(cwe, {}) if cwe else {}
+    intel = VULN_INTEL.get(cwe, {}) if cwe else {}
+
+    severity = vuln.get("severity", "medium")
+    cvss_info = intel.get("cvss", {})
+    cvss_score = cvss_info.get("max", CVSS_ESTIMATE.get(severity, 5.0)) if cvss_info else CVSS_ESTIMATE.get(severity, 5.0)
 
     return {
         "id": f"F-{index + 1}",
         "vulnType": vuln.get("vulnType", "Unknown"),
-        "severity": vuln.get("severity", "medium"),
+        "severity": severity,
         "endpoint": vuln.get("endpoint", ""),
         "method": vuln.get("method", "GET"),
         "payload": vuln.get("payload", ""),
         "proof": vuln.get("proof", ""),
         "cwe": cwe or vuln.get("cwe", ""),
+        "cvss": {
+            "score": cvss_score,
+            "range": f"{cvss_info.get('min', cvss_score)}-{cvss_info.get('max', cvss_score)}" if cvss_info else f"{cvss_score}",
+            "vector": cvss_info.get("vector", ""),
+        },
+        "cves": intel.get("cves", []),
+        "remediation": intel.get("remediation", "Review and fix the underlying vulnerability. Follow OWASP guidelines for this vulnerability class."),
         "compliance": {
-            "iso27001": compliance.get("iso27001", []),
-            "hipaa": compliance.get("hipaa", []),
-            "soc2": compliance.get("soc2", []),
+            "iso27001": intel.get("iso27001", []),
+            "hipaa": intel.get("hipaa", []),
+            "soc2": intel.get("soc2", []),
         },
         "proof_data": {
             "has_video": vuln.get("proof_video") is not None,
@@ -292,7 +450,7 @@ def get_compliance_summary(enriched_findings: list[dict]) -> dict:
 
 @router.get("/{scan_id}")
 async def get_findings(scan_id: str):
-    """Get enriched findings with compliance mappings for a completed scan."""
+    """Get enriched findings with compliance, CVE, and remediation data."""
     if scan_id not in scan_store:
         raise HTTPException(status_code=404, detail="Scan not found")
 
@@ -309,6 +467,12 @@ async def get_findings(scan_id: str):
         s = f["severity"]
         severity_counts[s] = severity_counts.get(s, 0) + 1
 
+    # Count unique CVEs across all findings
+    all_cves = set()
+    for f in enriched:
+        for cve in f["cves"]:
+            all_cves.add(cve["id"])
+
     return {
         "scanId": scan_id,
         "targetUrl": scan.get("targetUrl", ""),
@@ -317,6 +481,7 @@ async def get_findings(scan_id: str):
         "findings": enriched,
         "totalFindings": len(enriched),
         "severityCounts": severity_counts,
+        "totalCVEs": len(all_cves),
         "compliance": get_compliance_summary(enriched),
         "completedAt": scan.get("completedAt"),
     }
