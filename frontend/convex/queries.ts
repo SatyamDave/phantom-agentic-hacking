@@ -56,3 +56,13 @@ export const listSessions = query({
       .take(50)
   },
 })
+
+export const listScans = query({
+  args: {},
+  handler: async (ctx) => {
+    return ctx.db
+      .query("scans")
+      .order("desc")
+      .take(100)
+  },
+})

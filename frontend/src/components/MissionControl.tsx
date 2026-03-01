@@ -1,7 +1,9 @@
 import { useQuery } from 'convex/react'
 import { api } from '../../convex/_generated/api'
-import { useState, useEffect, useMemo, useRef } from 'react'
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
+import jsPDF from 'jspdf'
+import autoTable from 'jspdf-autotable'
 import ExploitTerminal from './ExploitTerminal'
 import BrowserFeed from './BrowserFeed'
 import ProofViewer from './ProofViewer'
@@ -325,6 +327,285 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
     return last && (Date.now() - last < 10000)
   }
 
+  // === PDF Report Generator (from Convex events) ===
+  const downloadPDF = useCallback(() => {
+    if (!events.length) return
+
+    const SEV_ORDER: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 }
+    const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' })
+    const pageWidth = doc.internal.pageSize.getWidth()
+    const mg = 18
+    const cw = pageWidth - mg * 2
+    let y = mg
+
+    const addPage = () => { doc.addPage(); y = mg }
+    const checkPage = (needed: number) => { if (y + needed > 275) addPage() }
+
+    // ── Cover ──────────────────────────────────────────────────────────
+    doc.setFillColor(15, 15, 35)
+    doc.rect(0, 0, pageWidth, 55, 'F')
+    doc.setFillColor(231, 76, 60)
+    doc.rect(0, 55, pageWidth, 1.5, 'F')
+
+    doc.setTextColor(231, 76, 60)
+    doc.setFontSize(28)
+    doc.setFont('helvetica', 'bold')
+    doc.text('PHANTOM', pageWidth / 2, 25, { align: 'center' })
+    doc.setTextColor(160, 160, 180)
+    doc.setFontSize(10)
+    doc.setFont('helvetica', 'normal')
+    doc.text('Autonomous Security Assessment Report', pageWidth / 2, 33, { align: 'center' })
+    doc.setTextColor(100, 100, 120)
+    doc.setFontSize(8)
+    doc.text('CONFIDENTIAL', pageWidth / 2, 42, { align: 'center' })
+    y = 65
+
+    // ── Scan Summary ───────────────────────────────────────────────────
+    const sevCounts: Record<string, number> = { critical: 0, high: 0, medium: 0, low: 0 }
+    vulns.forEach(v => { const s = (v.severity || 'medium').toLowerCase(); if (s in sevCounts) sevCounts[s]++ })
+
+    const scanComplete = events.find(e => e.type === 'scan_complete')
+    const duration = scanComplete?.payload?.duration ? `${Math.round(scanComplete.payload.duration)}s` : '—'
+
+    doc.setTextColor(30, 30, 50)
+    doc.setFontSize(14)
+    doc.setFont('helvetica', 'bold')
+    doc.text('Executive Summary', mg, y)
+    y += 8
+
+    autoTable(doc, {
+      startY: y, margin: { left: mg, right: mg },
+      head: [['Parameter', 'Value']],
+      body: [
+        ['Target', targetUrl],
+        ['Risk Score', `${latestRisk}/100`],
+        ['Duration', duration],
+        ['Total Vulnerabilities', String(vulns.length)],
+        ['Critical', String(sevCounts.critical)],
+        ['High', String(sevCounts.high)],
+        ['Medium', String(sevCounts.medium)],
+        ['Low', String(sevCounts.low)],
+        ['Endpoints Discovered', String(endpoints.length)],
+        ['Exploit Attempts', String(exploits.length)],
+        ['Total Events', String(events.length)],
+        ['Scan ID', scanId],
+        ['Date', new Date().toLocaleString()],
+      ],
+      theme: 'grid',
+      headStyles: { fillColor: [26, 26, 46], textColor: [255, 255, 255], fontSize: 9, fontStyle: 'bold' },
+      bodyStyles: { fontSize: 8.5, textColor: [40, 40, 60] },
+      alternateRowStyles: { fillColor: [248, 248, 252] },
+      columnStyles: { 0: { fontStyle: 'bold', cellWidth: 45 } },
+    })
+    y = (doc as any).lastAutoTable.finalY + 10
+
+    // ── Risk banner ────────────────────────────────────────────────────
+    checkPage(20)
+    const rc = latestRisk >= 70 ? [231, 76, 60] : latestRisk >= 40 ? [243, 156, 18] : [39, 174, 96]
+    doc.setFillColor(rc[0], rc[1], rc[2])
+    doc.roundedRect(mg, y, cw, 14, 2, 2, 'F')
+    doc.setTextColor(255, 255, 255)
+    doc.setFontSize(11)
+    doc.setFont('helvetica', 'bold')
+    doc.text(`RISK SCORE: ${latestRisk}/100`, pageWidth / 2, y + 9, { align: 'center' })
+    y += 22
+
+    // ── Agentic Features Summary ───────────────────────────────────────
+    const agenticTypes = [
+      'react_thought', 'react_action', 'react_observation', 'react_escalation',
+      'deepen_started', 'deepen_target', 'deepen_result',
+      'adversarial_challenge', 'adversarial_verdict',
+      'scope_expansion', 'task_delegated', 'technique_recalled', 'technique_learned',
+      'strategy_planned', 'strategy_reasoning',
+      'verification_started', 'verification_result',
+      'chain_started', 'chain_step', 'chain_complete',
+    ]
+    const agenticCounts: Record<string, number> = {}
+    events.forEach(e => { if (agenticTypes.includes(e.type)) agenticCounts[e.type] = (agenticCounts[e.type] || 0) + 1 })
+    const totalAgentic = Object.values(agenticCounts).reduce((a, b) => a + b, 0)
+
+    if (totalAgentic > 0) {
+      checkPage(30)
+      doc.setTextColor(30, 30, 50)
+      doc.setFontSize(14)
+      doc.setFont('helvetica', 'bold')
+      doc.text('Agentic Analysis Summary', mg, y)
+      y += 8
+
+      autoTable(doc, {
+        startY: y, margin: { left: mg, right: mg },
+        head: [['Feature', 'Events', 'Description']],
+        body: [
+          ['ReAct Attack Loops', String((agenticCounts['react_thought'] || 0) + (agenticCounts['react_action'] || 0) + (agenticCounts['react_observation'] || 0)), 'Multi-turn autonomous attack reasoning'],
+          ['Adversarial Critique', String((agenticCounts['adversarial_challenge'] || 0) + (agenticCounts['adversarial_verdict'] || 0)), 'AI skeptic validates findings'],
+          ['Iterative Deepening', String((agenticCounts['deepen_started'] || 0) + (agenticCounts['deepen_target'] || 0) + (agenticCounts['deepen_result'] || 0)), 'Deep-dive on promising targets'],
+          ['Scope Expansion', String(agenticCounts['scope_expansion'] || 0), 'Hidden path & config discovery'],
+          ['Exploit Chains', String((agenticCounts['chain_started'] || 0) + (agenticCounts['chain_step'] || 0) + (agenticCounts['chain_complete'] || 0)), 'Multi-step vulnerability chains'],
+          ['Verification', String((agenticCounts['verification_started'] || 0) + (agenticCounts['verification_result'] || 0)), 'Variant payload confirmation'],
+          ['Technique Memory', String((agenticCounts['technique_recalled'] || 0) + (agenticCounts['technique_learned'] || 0)), 'Cross-scan attack learning'],
+          ['Strategy Planning', String((agenticCounts['strategy_planned'] || 0) + (agenticCounts['strategy_reasoning'] || 0)), 'AI-driven attack planning'],
+        ].filter(row => parseInt(row[1]) > 0),
+        theme: 'grid',
+        headStyles: { fillColor: [26, 26, 46], textColor: [255, 255, 255], fontSize: 8, fontStyle: 'bold' },
+        bodyStyles: { fontSize: 8, textColor: [40, 40, 60] },
+        alternateRowStyles: { fillColor: [248, 248, 252] },
+        columnStyles: { 0: { fontStyle: 'bold', cellWidth: 40 }, 1: { cellWidth: 18, halign: 'center' } },
+      })
+      y = (doc as any).lastAutoTable.finalY + 12
+    }
+
+    // ── Vulnerability Overview Table ───────────────────────────────────
+    const sorted = [...vulns].sort((a, b) =>
+      (SEV_ORDER[(a.severity || '').toLowerCase()] ?? 9) - (SEV_ORDER[(b.severity || '').toLowerCase()] ?? 9)
+    )
+
+    checkPage(15)
+    doc.setTextColor(30, 30, 50)
+    doc.setFontSize(14)
+    doc.setFont('helvetica', 'bold')
+    doc.text('Vulnerability Findings', mg, y)
+    y += 3
+
+    if (sorted.length > 0) {
+      autoTable(doc, {
+        startY: y, margin: { left: mg, right: mg },
+        head: [['#', 'Severity', 'Vulnerability', 'Endpoint', 'Payload']],
+        body: sorted.map((v, i) => [
+          `F-${i + 1}`,
+          (v.severity || 'medium').toUpperCase(),
+          v.vulnType || v.type || 'Unknown',
+          `${v.method || 'GET'} ${v.endpoint || '—'}`,
+          (v.payload || '—').slice(0, 60) + ((v.payload || '').length > 60 ? '...' : ''),
+        ]),
+        theme: 'grid',
+        headStyles: { fillColor: [26, 26, 46], textColor: [255, 255, 255], fontSize: 8, fontStyle: 'bold' },
+        bodyStyles: { fontSize: 7, textColor: [40, 40, 60] },
+        alternateRowStyles: { fillColor: [248, 248, 252] },
+        columnStyles: { 0: { cellWidth: 12 }, 1: { cellWidth: 18 }, 4: { cellWidth: 45 } },
+        didParseCell: (hookData: any) => {
+          if (hookData.section === 'body' && hookData.column.index === 1) {
+            const sev = String(hookData.cell.raw).toLowerCase()
+            if (sev === 'critical') hookData.cell.styles.textColor = [231, 76, 60]
+            else if (sev === 'high') hookData.cell.styles.textColor = [230, 126, 34]
+            else if (sev === 'medium') hookData.cell.styles.textColor = [241, 196, 15]
+            else hookData.cell.styles.textColor = [52, 152, 219]
+            hookData.cell.styles.fontStyle = 'bold'
+          }
+        },
+      })
+      y = (doc as any).lastAutoTable.finalY + 12
+    }
+
+    // ── Detailed Findings ──────────────────────────────────────────────
+    sorted.forEach((v, idx) => {
+      checkPage(55)
+      const sevColors: Record<string, number[]> = {
+        critical: [231, 76, 60], high: [230, 126, 34], medium: [241, 196, 15], low: [52, 152, 219]
+      }
+      const sc = sevColors[(v.severity || '').toLowerCase()] ?? [100, 100, 100]
+
+      // Header bar
+      doc.setFillColor(sc[0], sc[1], sc[2])
+      doc.rect(mg, y, cw, 9, 'F')
+      doc.setTextColor(255, 255, 255)
+      doc.setFontSize(10)
+      doc.setFont('helvetica', 'bold')
+      doc.text(`F-${idx + 1}  ${v.vulnType || v.type || 'Unknown'}`, mg + 3, y + 6.5)
+      doc.setFontSize(8)
+      doc.setFont('helvetica', 'normal')
+      doc.text((v.severity || 'medium').toUpperCase(), pageWidth - mg - 3, y + 6.5, { align: 'right' })
+      y += 12
+
+      // Metadata table
+      const metaRows: string[][] = [
+        ['Endpoint', `${v.method || 'GET'} ${v.endpoint || '—'}`],
+        ['Payload', v.payload || '—'],
+      ]
+      if (v.cwe) metaRows.push(['CWE', v.cwe])
+      if (v.cvss) metaRows.push(['CVSS', `${v.cvss}`])
+      if (v.verification) metaRows.push(['Verification', v.verification])
+
+      autoTable(doc, {
+        startY: y, margin: { left: mg, right: mg },
+        body: metaRows,
+        theme: 'plain',
+        bodyStyles: { fontSize: 8, textColor: [40, 40, 60], cellPadding: 2 },
+        columnStyles: { 0: { fontStyle: 'bold', cellWidth: 25, textColor: [80, 80, 100] } },
+      })
+      y = (doc as any).lastAutoTable.finalY + 3
+
+      // Evidence / proof
+      if (v.proof) {
+        checkPage(25)
+        doc.setFillColor(245, 245, 250)
+        const proofLines = doc.splitTextToSize(String(v.proof), cw - 8)
+        const proofH = Math.min(proofLines.length * 3.8 + 10, 55)
+        doc.roundedRect(mg, y, cw, proofH, 1, 1, 'F')
+        doc.setTextColor(80, 80, 100)
+        doc.setFontSize(7)
+        doc.setFont('helvetica', 'bold')
+        doc.text('EVIDENCE', mg + 4, y + 5)
+        doc.setFont('courier', 'normal')
+        doc.setFontSize(7)
+        doc.setTextColor(60, 60, 80)
+        const visible = proofLines.slice(0, Math.floor((proofH - 10) / 3.8))
+        doc.text(visible, mg + 4, y + 10)
+        y += proofH + 3
+      }
+
+      y += 6
+    })
+
+    // ── Endpoints Discovered ───────────────────────────────────────────
+    if (endpoints.length > 0) {
+      checkPage(20)
+      doc.setTextColor(30, 30, 50)
+      doc.setFontSize(14)
+      doc.setFont('helvetica', 'bold')
+      doc.text('Endpoints Discovered', mg, y)
+      y += 3
+
+      autoTable(doc, {
+        startY: y, margin: { left: mg, right: mg },
+        head: [['#', 'Path', 'Method', 'Status', 'Type']],
+        body: endpoints.slice(0, 50).map((ep, i) => [
+          String(i + 1),
+          ep.path || ep.url || '—',
+          ep.method || 'GET',
+          ep.status ? String(ep.status) : '—',
+          ep.type || '—',
+        ]),
+        theme: 'grid',
+        headStyles: { fillColor: [26, 26, 46], textColor: [255, 255, 255], fontSize: 7.5, fontStyle: 'bold' },
+        bodyStyles: { fontSize: 7, textColor: [40, 40, 60] },
+        alternateRowStyles: { fillColor: [248, 248, 252] },
+        columnStyles: { 0: { cellWidth: 10 } },
+      })
+      y = (doc as any).lastAutoTable.finalY + 12
+    }
+
+    // ── Footer on every page ───────────────────────────────────────────
+    const totalPages = doc.getNumberOfPages()
+    for (let i = 1; i <= totalPages; i++) {
+      doc.setPage(i)
+      doc.setFillColor(15, 15, 35)
+      doc.rect(0, 287, pageWidth, 10, 'F')
+      doc.setTextColor(120, 120, 140)
+      doc.setFontSize(6.5)
+      doc.setFont('helvetica', 'normal')
+      doc.text(`PHANTOM Autonomous Security Assessment — ${targetUrl} — CONFIDENTIAL`, pageWidth / 2, 293, { align: 'center' })
+      doc.text(`Page ${i} of ${totalPages}`, pageWidth - mg, 293, { align: 'right' })
+    }
+
+    // ── Save ───────────────────────────────────────────────────────────
+    try {
+      const hostname = new URL(targetUrl).hostname || 'target'
+      doc.save(`phantom-assessment-${hostname}-${scanId.slice(0, 8)}.pdf`)
+    } catch {
+      doc.save(`phantom-assessment-${scanId.slice(0, 8)}.pdf`)
+    }
+  }, [events, vulns, endpoints, exploits, latestRisk, targetUrl, scanId])
+
   // Auto-scroll
   useEffect(() => {
     if (feedRef.current) {
@@ -493,10 +774,10 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack, on
                 POC REPLAY →
               </button>
               <button
-                onClick={() => window.open(`${API_BASE}/reports/${scanId}/download`)}
+                onClick={downloadPDF}
                 className="font-terminal text-[10px] px-2.5 py-1 border border-[#1a1a1a] text-[#a1a1aa] hover:border-[#2a2a2a] hover:text-white rounded cursor-pointer transition-colors"
               >
-                DOWNLOAD REPORT
+                DOWNLOAD PDF
               </button>
             </div>
           )}

@@ -1,5 +1,7 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useCallback } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
+import jsPDF from 'jspdf'
+import autoTable from 'jspdf-autotable'
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api'
 
@@ -129,6 +131,306 @@ export default function FindingsPage({ scanId, targetUrl, onBack }: Props) {
            (data.compliance.soc2.criteria_violated || 0)
   }, [data])
 
+  const downloadPDF = useCallback(() => {
+    if (!data) return
+
+    const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' })
+    const pageWidth = doc.internal.pageSize.getWidth()
+    const margin = 18
+    const contentWidth = pageWidth - margin * 2
+    let y = margin
+
+    const addPage = () => { doc.addPage(); y = margin }
+    const checkPage = (needed: number) => { if (y + needed > 275) addPage() }
+
+    // ── Cover / Title ─────────────────────────────────────────────────
+    doc.setFillColor(15, 15, 35)
+    doc.rect(0, 0, pageWidth, 55, 'F')
+    doc.setFillColor(231, 76, 60)
+    doc.rect(0, 55, pageWidth, 1.5, 'F')
+
+    doc.setTextColor(231, 76, 60)
+    doc.setFontSize(28)
+    doc.setFont('helvetica', 'bold')
+    doc.text('PHANTOM', pageWidth / 2, 25, { align: 'center' })
+
+    doc.setTextColor(160, 160, 180)
+    doc.setFontSize(10)
+    doc.setFont('helvetica', 'normal')
+    doc.text('Autonomous Security Assessment Report', pageWidth / 2, 33, { align: 'center' })
+
+    doc.setTextColor(100, 100, 120)
+    doc.setFontSize(8)
+    doc.text('CONFIDENTIAL', pageWidth / 2, 42, { align: 'center' })
+
+    y = 65
+
+    // ── Summary table ─────────────────────────────────────────────────
+    doc.setTextColor(30, 30, 50)
+    doc.setFontSize(14)
+    doc.setFont('helvetica', 'bold')
+    doc.text('Executive Summary', margin, y)
+    y += 8
+
+    autoTable(doc, {
+      startY: y,
+      margin: { left: margin, right: margin },
+      head: [['Parameter', 'Value']],
+      body: [
+        ['Target', data.targetUrl],
+        ['Risk Score', `${data.riskScore}/100`],
+        ['Total Findings', String(data.totalFindings)],
+        ['Critical', String(data.severityCounts?.critical ?? sevCounts.critical)],
+        ['High', String(data.severityCounts?.high ?? sevCounts.high)],
+        ['Medium', String(data.severityCounts?.medium ?? sevCounts.medium)],
+        ['Low', String(data.severityCounts?.low ?? sevCounts.low)],
+        ['CVE References', String(data.totalCVEs)],
+        ['Compliance Violations', String(totalCompliance)],
+        ['Assessment Date', data.completedAt ? new Date(data.completedAt).toLocaleString() : new Date().toLocaleString()],
+        ['Scan ID', data.scanId],
+      ],
+      theme: 'grid',
+      headStyles: { fillColor: [26, 26, 46], textColor: [255, 255, 255], fontSize: 9, fontStyle: 'bold' },
+      bodyStyles: { fontSize: 8.5, textColor: [40, 40, 60] },
+      alternateRowStyles: { fillColor: [248, 248, 252] },
+      columnStyles: { 0: { fontStyle: 'bold', cellWidth: 45 } },
+    })
+
+    y = (doc as any).lastAutoTable.finalY + 12
+
+    // ── Risk Score Visual ─────────────────────────────────────────────
+    checkPage(20)
+    const riskCol = data.riskScore >= 70 ? [231, 76, 60] : data.riskScore >= 40 ? [243, 156, 18] : [39, 174, 96]
+    doc.setFillColor(riskCol[0], riskCol[1], riskCol[2])
+    doc.roundedRect(margin, y, contentWidth, 14, 2, 2, 'F')
+    doc.setTextColor(255, 255, 255)
+    doc.setFontSize(11)
+    doc.setFont('helvetica', 'bold')
+    doc.text(`RISK SCORE: ${data.riskScore}/100`, pageWidth / 2, y + 9, { align: 'center' })
+    y += 22
+
+    // ── Findings ──────────────────────────────────────────────────────
+    const sortedFindings = [...data.findings].sort((a, b) =>
+      (SEV_ORDER[a.severity] ?? 9) - (SEV_ORDER[b.severity] ?? 9)
+    )
+
+    checkPage(12)
+    doc.setTextColor(30, 30, 50)
+    doc.setFontSize(14)
+    doc.setFont('helvetica', 'bold')
+    doc.text('Vulnerability Findings', margin, y)
+    y += 3
+
+    // Findings overview table
+    autoTable(doc, {
+      startY: y,
+      margin: { left: margin, right: margin },
+      head: [['#', 'Severity', 'Vulnerability', 'Endpoint', 'CVSS', 'CWE']],
+      body: sortedFindings.map((f, i) => [
+        f.id || `F-${i + 1}`,
+        f.severity.toUpperCase(),
+        f.vulnType,
+        `${f.method} ${f.endpoint}`,
+        f.cvss.score.toFixed(1),
+        f.cwe || '—',
+      ]),
+      theme: 'grid',
+      headStyles: { fillColor: [26, 26, 46], textColor: [255, 255, 255], fontSize: 8, fontStyle: 'bold' },
+      bodyStyles: { fontSize: 7.5, textColor: [40, 40, 60] },
+      alternateRowStyles: { fillColor: [248, 248, 252] },
+      columnStyles: {
+        0: { cellWidth: 12 },
+        1: { cellWidth: 18 },
+        4: { cellWidth: 12, halign: 'center' },
+        5: { cellWidth: 22 },
+      },
+      didParseCell: (hookData: any) => {
+        if (hookData.section === 'body' && hookData.column.index === 1) {
+          const sev = String(hookData.cell.raw).toLowerCase()
+          if (sev === 'critical') hookData.cell.styles.textColor = [231, 76, 60]
+          else if (sev === 'high') hookData.cell.styles.textColor = [230, 126, 34]
+          else if (sev === 'medium') hookData.cell.styles.textColor = [241, 196, 15]
+          else hookData.cell.styles.textColor = [52, 152, 219]
+          hookData.cell.styles.fontStyle = 'bold'
+        }
+      },
+    })
+
+    y = (doc as any).lastAutoTable.finalY + 12
+
+    // ── Detailed findings ─────────────────────────────────────────────
+    sortedFindings.forEach((f, idx) => {
+      checkPage(60)
+
+      // Finding header bar
+      const sevColors: Record<string, number[]> = {
+        critical: [231, 76, 60], high: [230, 126, 34], medium: [241, 196, 15], low: [52, 152, 219]
+      }
+      const sc = sevColors[f.severity] ?? [100, 100, 100]
+
+      doc.setFillColor(sc[0], sc[1], sc[2])
+      doc.rect(margin, y, contentWidth, 9, 'F')
+      doc.setTextColor(255, 255, 255)
+      doc.setFontSize(10)
+      doc.setFont('helvetica', 'bold')
+      doc.text(`${f.id || `F-${idx + 1}`}  ${f.vulnType}`, margin + 3, y + 6.5)
+
+      doc.setFontSize(8)
+      doc.setFont('helvetica', 'normal')
+      doc.text(`CVSS ${f.cvss.score.toFixed(1)} | ${f.severity.toUpperCase()}`, pageWidth - margin - 3, y + 6.5, { align: 'right' })
+
+      y += 12
+
+      // Metadata
+      autoTable(doc, {
+        startY: y,
+        margin: { left: margin, right: margin },
+        body: [
+          ['Endpoint', `${f.method} ${f.endpoint}`],
+          ['CWE', f.cwe || '—'],
+          ['CVSS', `${f.cvss.score.toFixed(1)} (${f.cvss.range}) ${f.cvss.vector || ''}`],
+          ['Payload', f.payload || '—'],
+        ],
+        theme: 'plain',
+        bodyStyles: { fontSize: 8, textColor: [40, 40, 60], cellPadding: 2 },
+        columnStyles: { 0: { fontStyle: 'bold', cellWidth: 25, textColor: [80, 80, 100] } },
+      })
+      y = (doc as any).lastAutoTable.finalY + 3
+
+      // Evidence
+      if (f.proof) {
+        checkPage(25)
+        doc.setFillColor(245, 245, 250)
+        const proofLines = doc.splitTextToSize(f.proof, contentWidth - 8)
+        const proofHeight = Math.min(proofLines.length * 3.8 + 10, 60)
+        doc.roundedRect(margin, y, contentWidth, proofHeight, 1, 1, 'F')
+        doc.setTextColor(80, 80, 100)
+        doc.setFontSize(7)
+        doc.setFont('helvetica', 'bold')
+        doc.text('EVIDENCE', margin + 4, y + 5)
+        doc.setFont('courier', 'normal')
+        doc.setFontSize(7)
+        doc.setTextColor(60, 60, 80)
+        const visibleLines = proofLines.slice(0, Math.floor((proofHeight - 10) / 3.8))
+        doc.text(visibleLines, margin + 4, y + 10)
+        y += proofHeight + 3
+      }
+
+      // Remediation
+      if (f.remediation) {
+        checkPage(20)
+        doc.setFillColor(236, 253, 245)
+        const remLines = doc.splitTextToSize(f.remediation, contentWidth - 8)
+        const remHeight = Math.min(remLines.length * 3.8 + 10, 40)
+        doc.roundedRect(margin, y, contentWidth, remHeight, 1, 1, 'F')
+        doc.setTextColor(21, 128, 61)
+        doc.setFontSize(7)
+        doc.setFont('helvetica', 'bold')
+        doc.text('REMEDIATION', margin + 4, y + 5)
+        doc.setFont('helvetica', 'normal')
+        doc.setFontSize(7)
+        doc.setTextColor(40, 80, 50)
+        const visibleRem = remLines.slice(0, Math.floor((remHeight - 10) / 3.8))
+        doc.text(visibleRem, margin + 4, y + 10)
+        y += remHeight + 3
+      }
+
+      // CVEs
+      if (f.cves.length > 0) {
+        checkPage(15)
+        autoTable(doc, {
+          startY: y,
+          margin: { left: margin, right: margin },
+          head: [['CVE ID', 'CVSS', 'Description']],
+          body: f.cves.map(c => [c.id, String(c.cvss), c.desc]),
+          theme: 'grid',
+          headStyles: { fillColor: [44, 62, 80], textColor: [255, 255, 255], fontSize: 7, fontStyle: 'bold' },
+          bodyStyles: { fontSize: 7, textColor: [40, 40, 60] },
+          columnStyles: { 0: { cellWidth: 30 }, 1: { cellWidth: 12, halign: 'center' } },
+        })
+        y = (doc as any).lastAutoTable.finalY + 3
+      }
+
+      y += 6
+    })
+
+    // ── Compliance Section ─────────────────────────────────────────────
+    checkPage(20)
+    doc.setTextColor(30, 30, 50)
+    doc.setFontSize(14)
+    doc.setFont('helvetica', 'bold')
+    doc.text('Compliance Impact', margin, y)
+    y += 8
+
+    const frameworks = [
+      { key: 'iso27001' as const, label: 'ISO 27001', color: [59, 130, 246] },
+      { key: 'hipaa' as const, label: 'HIPAA', color: [16, 185, 129] },
+      { key: 'soc2' as const, label: 'SOC 2', color: [139, 92, 246] },
+    ]
+
+    frameworks.forEach(fw => {
+      const fwData = data.compliance[fw.key]
+      const violations = fw.key === 'iso27001'
+        ? (fwData as ComplianceSummary['iso27001']).controls_violated
+        : fw.key === 'hipaa'
+          ? (fwData as ComplianceSummary['hipaa']).sections_violated
+          : (fwData as ComplianceSummary['soc2']).criteria_violated
+      const controls = fw.key === 'iso27001'
+        ? (fwData as ComplianceSummary['iso27001']).controls
+        : fw.key === 'hipaa'
+          ? (fwData as ComplianceSummary['hipaa']).sections
+          : (fwData as ComplianceSummary['soc2']).criteria
+
+      if (violations === 0) return
+
+      checkPage(15)
+      doc.setFillColor(fw.color[0], fw.color[1], fw.color[2])
+      doc.rect(margin, y, 2, 6, 'F')
+      doc.setTextColor(fw.color[0], fw.color[1], fw.color[2])
+      doc.setFontSize(10)
+      doc.setFont('helvetica', 'bold')
+      doc.text(`${fw.label} — ${violations} violation${violations !== 1 ? 's' : ''}`, margin + 5, y + 5)
+      y += 9
+
+      autoTable(doc, {
+        startY: y,
+        margin: { left: margin, right: margin },
+        head: [['Control', 'Related Findings']],
+        body: controls.map((controlId: string) => {
+          const related = data.findings.filter(f =>
+            f.compliance[fw.key].some((item: ComplianceItem) =>
+              (item.control || item.section || item.criteria) === controlId
+            )
+          )
+          return [controlId, related.map(f => `${f.id} (${f.severity})`).join(', ') || '—']
+        }),
+        theme: 'grid',
+        headStyles: { fillColor: [fw.color[0], fw.color[1], fw.color[2]], textColor: [255, 255, 255], fontSize: 8, fontStyle: 'bold' },
+        bodyStyles: { fontSize: 7.5, textColor: [40, 40, 60] },
+        columnStyles: { 0: { cellWidth: 35, fontStyle: 'bold' } },
+      })
+
+      y = (doc as any).lastAutoTable.finalY + 8
+    })
+
+    // ── Footer on every page ──────────────────────────────────────────
+    const totalPages = doc.getNumberOfPages()
+    for (let i = 1; i <= totalPages; i++) {
+      doc.setPage(i)
+      doc.setFillColor(15, 15, 35)
+      doc.rect(0, 287, pageWidth, 10, 'F')
+      doc.setTextColor(120, 120, 140)
+      doc.setFontSize(6.5)
+      doc.setFont('helvetica', 'normal')
+      doc.text(`PHANTOM Autonomous Security Assessment — ${data.targetUrl} — CONFIDENTIAL`, pageWidth / 2, 293, { align: 'center' })
+      doc.text(`Page ${i} of ${totalPages}`, pageWidth - margin, 293, { align: 'right' })
+    }
+
+    // ── Save ──────────────────────────────────────────────────────────
+    const hostname = new URL(data.targetUrl).hostname || 'target'
+    doc.save(`phantom-assessment-${hostname}-${data.scanId.slice(0, 8)}.pdf`)
+  }, [data, sevCounts, totalCompliance])
+
   // ── loading / error ────────────────────────────────────────────────────────
 
   if (loading) {
@@ -217,10 +519,10 @@ export default function FindingsPage({ scanId, targetUrl, onBack }: Props) {
           <div className="w-px h-4 bg-[#1a1a1a]" />
 
           <button
-            onClick={() => window.open(`${API_BASE}/reports/${scanId}/download`)}
+            onClick={downloadPDF}
             className="font-terminal text-[9px] px-2 py-0.5 border border-[#1a1a1a] text-[#71717a] hover:border-[#2a2a2a] hover:text-white rounded cursor-pointer transition-colors"
           >
-            DOWNLOAD REPORT
+            DOWNLOAD PDF
           </button>
         </div>
       </div>
