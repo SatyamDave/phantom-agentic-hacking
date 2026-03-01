@@ -1,6 +1,7 @@
 import { useQuery } from 'convex/react'
 import { api } from '../../convex/_generated/api'
 import { useState, useEffect, useMemo, useRef } from 'react'
+import { motion, AnimatePresence } from 'framer-motion'
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api'
 
@@ -336,44 +337,294 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack }: 
           </div>
         </div>
 
-        {/* Center Panel - Agent Communications */}
-        <div className="flex-1 flex flex-col border-r border-[#1a1a1a]">
-          {/* Agent Comms Header */}
-          <div className="flex-1 overflow-y-auto p-4">
-            <div className="flex items-center justify-between mb-3">
-              <span className="font-terminal text-[10px] text-[#a1a1aa] tracking-widest">AGENT COMMUNICATIONS</span>
-              {isRunning && (
-                <span className="flex items-center gap-1.5 font-terminal text-[10px] text-red-400">
-                  <span className="w-1.5 h-1.5 rounded-full bg-red-500 pulse" />
-                  LIVE
-                </span>
-              )}
+        {/* Center Panel - 8-bit Agent Arena */}
+        <div className="flex-1 flex flex-col border-r border-[#1a1a1a] bg-[#0a0a0a] overflow-hidden">
+          {/* Game Header */}
+          <div className="h-8 shrink-0 bg-[#000000] border-b border-[#1a1a1a] flex items-center px-3 justify-between">
+            <div className="flex items-center gap-2">
+              <div className="w-2 h-2" style={{
+                backgroundColor: '#22c55e',
+                boxShadow: '0 0 4px #22c55e',
+                imageRendering: 'pixelated'
+              }} />
+              <span className="font-terminal text-[9px] text-[#22c55e] tracking-wider">AGENT ARENA</span>
             </div>
+            {isRunning && (
+              <div className="flex items-center gap-1">
+                <div className="w-1 h-1 bg-red-500 animate-pulse" />
+                <span className="font-terminal text-[8px] text-red-400">LIVE</span>
+              </div>
+            )}
+          </div>
 
-            {/* Messages Feed */}
-            <div ref={feedRef} className="space-y-1.5">
-              {agentMessages.length === 0 ? (
-                <div className="font-terminal text-[10px] text-[#71717a]">
-                  awaiting agent communications<span className="blink">▊</span>
+          {/* 8-bit Arena World */}
+          <div className="flex-1 relative overflow-hidden" style={{ imageRendering: 'pixelated' }}>
+            {/* Pixel grid background */}
+            <div className="absolute inset-0" style={{
+              backgroundImage: `
+                repeating-linear-gradient(0deg, transparent, transparent 15px, #0f0f0f 15px, #0f0f0f 16px),
+                repeating-linear-gradient(90deg, transparent, transparent 15px, #0f0f0f 15px, #0f0f0f 16px)
+              `
+            }} />
+
+            {agentMessages.length === 0 ? (
+              <div className="absolute inset-0 flex items-center justify-center">
+                <div className="text-center">
+                  <div className="font-terminal text-[10px] text-[#3f3f46] mb-2">
+                    WAITING FOR AGENTS<span className="blink">...</span>
+                  </div>
+                  <div className="w-16 h-1 bg-[#1a1a1a] mx-auto" />
                 </div>
-              ) : (
-                agentMessages.map((msg, i) => {
-                  const time = new Date(msg.timestamp).toLocaleTimeString('en-US', { hour12: false })
-                  const fromColor = getAgentColor(msg.from)
-                  const borderClass = msg.messageType === 'alert' ? 'border-l-2 border-red-500/50 pl-2' : msg.messageType === 'finding' ? 'border-l-2 border-amber-500/50 pl-2' : 'pl-2'
-
-                  return (
-                    <div key={i} className={`mb-1.5 slide-up ${borderClass}`}>
-                      <span className="font-terminal text-[10px] text-[#52525b]">[{time}]&nbsp;</span>
-                      <span className="font-terminal text-[10px] font-medium" style={{ color: fromColor }}>{msg.from}</span>
-                      <span className="font-terminal text-[10px] text-[#52525b]">&nbsp;→&nbsp;</span>
-                      <span className="font-terminal text-[10px] text-[#71717a]">{msg.to}</span>
-                      <span className="font-terminal text-[10px] text-[#a1a1aa]">:&nbsp;{msg.message}</span>
+              </div>
+            ) : (
+              <>
+                {/* Central Target Site - 8-bit Server/Globe */}
+                <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-0">
+                  <motion.div
+                    animate={{ scale: isRunning ? [1, 1.05, 1] : 1 }}
+                    transition={{ repeat: Infinity, duration: 2 }}
+                    className="relative w-20 h-20"
+                  >
+                    {/* Server body */}
+                    <div className="absolute inset-0 border-2 border-[#1a1a1a] bg-[#050505] rounded flex flex-col p-2 gap-1 overflow-hidden">
+                      <div className="flex gap-1">
+                        <div className={`w-1 h-1 bg-green-500 ${isRunning ? 'animate-pulse' : ''}`} />
+                        <div className="w-full h-[1px] bg-[#1a1a1a] mt-[2px]" />
+                      </div>
+                      <div className="flex-1 border border-[#1a1a1a] flex flex-col p-1 gap-1">
+                        <div className="w-full h-1 bg-[#101010]" />
+                        <div className="w-[80%] h-1 bg-[#101010]" />
+                        <div className="w-full h-1 bg-[#101010]" />
+                      </div>
+                      <div className="flex justify-between">
+                        <div className="w-1 h-1 bg-blue-500/50" />
+                        <div className="w-1 h-1 bg-blue-500/50" />
+                        <div className="w-1 h-1 bg-blue-500/50" />
+                      </div>
                     </div>
-                  )
-                })
-              )}
-            </div>
+                    {/* Glowing shield */}
+                    <div className="absolute -inset-4 border border-cyan-500/10 rounded-full animate-reverse-spin" />
+                    <div className="absolute -inset-2 border-2 border-cyan-500/5 rounded-full animate-spin-slow" />
+                  </motion.div>
+                </div>
+
+                {/* Packet Animations (Framer Motion) */}
+                <AnimatePresence>
+                  {(() => {
+                    const latestMsg = agentMessages[agentMessages.length - 1]
+                    if (!latestMsg || Date.now() - latestMsg.timestamp > 3000) return null
+
+                    const agents = ['Recon', 'Injection', 'XSS', 'Auth', 'SSRF', 'Report']
+                    const activeIdx = agents.findIndex(a => latestMsg.from.includes(a))
+                    if (activeIdx === -1) return null
+
+                    const angle = (activeIdx * 2 * Math.PI) / agents.length - Math.PI / 2
+                    const startX = 50 + 35 * Math.cos(angle)
+                    const startY = 50 + 35 * Math.sin(angle)
+
+                    return [1, 2, 3].map(i => (
+                      <motion.div
+                        key={`${latestMsg.timestamp}-${i}`}
+                        initial={{ left: `${startX}%`, top: `${startY}%`, opacity: 1, scale: 1 }}
+                        animate={{ left: '50%', top: '50%', opacity: 0, scale: 0.2 }}
+                        transition={{ duration: 1, delay: i * 0.2, ease: "linear" }}
+                        className="absolute w-1.5 h-1.5 z-10"
+                        style={{ backgroundColor: getAgentColor(latestMsg.from) }}
+                      />
+                    ))
+                  })()}
+                </AnimatePresence>
+
+                {/* Fixed agent positions in a circle */}
+                {(() => {
+                  const agents = ['Recon', 'Injection', 'XSS', 'Auth', 'SSRF', 'Report']
+                  const centerX = 50 // percentage
+                  const centerY = 50 // percentage
+                  const radius = 35 // percentage
+
+                  // Get last message for each agent
+                  const agentStates = agents.reduce((acc, agentName) => {
+                    const messages = agentMessages.filter(m => m.from.includes(agentName))
+                    const lastMsg = messages[messages.length - 1]
+                    acc[agentName] = lastMsg || null
+                    return acc
+                  }, {} as Record<string, typeof agentMessages[0] | null>)
+
+                  return agents.map((agentName, idx) => {
+                    const angle = (idx * 2 * Math.PI) / agents.length - Math.PI / 2
+                    const x = centerX + radius * Math.cos(angle)
+                    const y = centerY + radius * Math.sin(angle)
+
+                    const agentColor = getAgentColor(agentName + ' Analyzer')
+                    const msg = agentStates[agentName]
+                    const isActive = msg && agentMessages[agentMessages.length - 1]?.from === msg.from
+                    const isThinking = msg && /beginning|analyzing|received/i.test(msg.message)
+                    const isVuln = msg && /critical|high|confirmed/i.test(msg.message.toLowerCase())
+                    const isComplete = msg && /complete/i.test(msg.message)
+
+                    return (
+                      <div
+                        key={agentName}
+                        className="absolute"
+                        style={{
+                          left: `${x}%`,
+                          top: `${y}%`,
+                          transform: 'translate(-50%, -50%)'
+                        }}
+                      >
+                        {/* Vulnerability explosion effect */}
+                        {isVuln && isActive && (
+                          <div className="absolute -top-12 left-1/2 -translate-x-1/2 z-20">
+                            {Array.from({ length: 8 }).map((_, i) => (
+                              <div
+                                key={i}
+                                className="absolute w-1.5 h-1.5 bg-red-500 animate-ping"
+                                style={{
+                                  left: `${Math.cos((i * Math.PI) / 4) * 16}px`,
+                                  top: `${Math.sin((i * Math.PI) / 4) * 16}px`,
+                                  animationDelay: `${i * 0.1}s`
+                                }}
+                              />
+                            ))}
+                            <div className="relative w-8 h-8 flex items-center justify-center">
+                              <span className="text-red-500 text-2xl animate-bounce">⚠</span>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Completion treasure */}
+                        {isComplete && !isVuln && isActive && (
+                          <div className="absolute -top-12 left-1/2 -translate-x-1/2 z-20">
+                            <div className="w-8 h-8 relative">
+                              <div className="absolute bottom-0 w-8 h-4 bg-amber-600 border-2 border-amber-800" />
+                              <div className="absolute top-0 w-8 h-4 bg-amber-500 border-2 border-amber-700" />
+                              <div className="absolute -top-1 left-1 w-1 h-1 bg-yellow-300 animate-ping" />
+                              <div className="absolute -top-1 right-1 w-1 h-1 bg-yellow-300 animate-ping" style={{ animationDelay: '0.2s' }} />
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Speech/Thought bubble */}
+                        <AnimatePresence>
+                          {msg && isActive && (
+                            <motion.div
+                              initial={{ scale: 0, opacity: 0, y: 10 }}
+                              animate={{ scale: 1, opacity: 1, y: 0 }}
+                              exit={{ scale: 0, opacity: 0, y: 10 }}
+                              className="absolute -top-24 left-1/2 -translate-x-1/2 w-40 z-10"
+                            >
+                              {isThinking ? (
+                                <div className="relative">
+                                  <div className="absolute bottom-0 left-8 w-1 h-1 bg-white/60 rounded-full" />
+                                  <div className="absolute bottom-1 left-10 w-1.5 h-1.5 bg-white/60 rounded-full" />
+                                  <div className="w-full bg-[#0a0a0a]/95 border-2 border-[#1a1a1a] rounded-2xl p-2 text-center backdrop-blur-sm shadow-xl">
+                                    <div className="font-terminal text-[9px] text-[#a1a1aa]">
+                                      <span className="animate-pulse">thinking...</span>
+                                    </div>
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="relative">
+                                  <div className="absolute bottom-0 left-1/2 -translate-x-1/2 w-0 h-0 border-l-[6px] border-r-[6px] border-t-[10px] border-transparent border-t-[#1a1a1a]" />
+                                  <div className="bg-[#0a0a0a]/95 border-2 border-[#1a1a1a] rounded-lg p-2 backdrop-blur-sm shadow-xl">
+                                    <div className="font-terminal text-[8px] text-[#e4e4e7] leading-tight max-h-16 overflow-hidden">
+                                      {msg.message.length > 80 ? msg.message.slice(0, 77) + '...' : msg.message}
+                                    </div>
+                                  </div>
+                                </div>
+                              )}
+                            </motion.div>
+                          )}
+                        </AnimatePresence>
+
+                        {/* 8-bit Robot Character */}
+                        <motion.div
+                          animate={{
+                            y: [0, -2, 0],
+                          }}
+                          transition={{
+                            repeat: Infinity,
+                            duration: 2,
+                            ease: "easeInOut",
+                            delay: idx * 0.3
+                          }}
+                          className="relative"
+                        >
+                          {/* Agent name tag */}
+                          <div className="absolute -top-4 left-1/2 -translate-x-1/2 whitespace-nowrap">
+                            <div className="font-terminal text-[8px] px-1.5 py-0.5 rounded" style={{
+                              color: agentColor,
+                              backgroundColor: `${agentColor}10`,
+                              border: `1px solid ${agentColor}30`
+                            }}>
+                              {agentName}
+                            </div>
+                          </div>
+
+                          {/* 16x16 Robot sprite */}
+                          <div className={`grid grid-cols-16 grid-rows-16 gap-[0.5px] w-16 h-16 transition-all ${isActive ? 'scale-110 brightness-125' : 'scale-100 opacity-60'}`}
+                            style={{ imageRendering: 'pixelated' }}>
+                            {/* Antenna */}
+                            <div className="col-start-8 col-span-2 row-start-1 row-span-2" style={{ backgroundColor: agentColor, opacity: 0.6 }} />
+                            <div className="col-start-8 col-span-2 row-start-1" style={{ backgroundColor: agentColor }} />
+
+                            {/* Head */}
+                            <div className="col-start-5 col-span-8 row-start-3 row-span-4" style={{ backgroundColor: agentColor, opacity: 0.9 }} />
+
+                            {/* Eyes */}
+                            <div className="col-start-6 col-span-2 row-start-4 row-span-2 bg-black" />
+                            <div className="col-start-11 col-span-2 row-start-4 row-span-2 bg-black" />
+
+                            {/* Eye glow/scan line for active */}
+                            {isActive ? (
+                              <>
+                                <div className="col-start-6 col-span-7 row-start-4 h-[1px] bg-cyan-400/50 animate-scan-y" />
+                                <div className="col-start-7 row-start-5 bg-cyan-400 animate-pulse" />
+                                <div className="col-start-11 row-start-5 bg-cyan-400 animate-pulse" />
+                              </>
+                            ) : (
+                              /* Idle blink */
+                              <div className="col-start-6 col-span-7 row-start-4 h-[2px] bg-black animate-blink" style={{ animationDelay: `${idx * 1.5}s` }} />
+                            )}
+
+                            {/* Body */}
+                            <div className="col-start-4 col-span-10 row-start-7 row-span-5" style={{ backgroundColor: agentColor, opacity: 0.8 }} />
+                            <div className="col-start-7 col-span-4 row-start-8 row-span-3 bg-[#131313]" />
+
+                            {/* Arms */}
+                            <div className="col-start-2 col-span-2 row-start-8 row-span-4" style={{ backgroundColor: agentColor, opacity: 0.7 }} />
+                            <div className="col-start-13 col-span-2 row-start-8 row-span-4" style={{ backgroundColor: agentColor, opacity: 0.7 }} />
+
+                            {/* Hands */}
+                            <div className="col-start-2 col-span-2 row-start-12 row-span-2" style={{ backgroundColor: agentColor }} />
+                            <div className="col-start-13 col-span-2 row-start-12 row-span-2" style={{ backgroundColor: agentColor }} />
+
+                            {/* Legs */}
+                            <div className="col-start-5 col-span-3 row-start-12 row-span-4" style={{ backgroundColor: agentColor, opacity: 0.7 }} />
+                            <div className="col-start-10 col-span-3 row-start-12 row-span-4" style={{ backgroundColor: agentColor, opacity: 0.7 }} />
+
+                            {/* Feet */}
+                            <div className="col-start-4 col-span-4 row-start-15 row-span-2" style={{ backgroundColor: agentColor }} />
+                            <div className="col-start-9 col-span-4 row-start-15 row-span-2" style={{ backgroundColor: agentColor }} />
+                          </div>
+
+                          {/* Active indicator */}
+                          {isActive && (
+                            <div className="absolute -bottom-2 left-1/2 -translate-x-1/2">
+                              <div className="flex justify-center gap-1">
+                                <div className="w-1 h-1 bg-white animate-bounce" />
+                                <div className="w-1 h-1 bg-white animate-bounce" style={{ animationDelay: '0.1s' }} />
+                                <div className="w-1 h-1 bg-white animate-bounce" style={{ animationDelay: '0.2s' }} />
+                              </div>
+                            </div>
+                          )}
+                        </motion.div>
+                      </div>
+                    )
+                  })
+                })()}
+              </>
+            )}
           </div>
 
           {/* Exploit Log */}
@@ -429,9 +680,9 @@ export default function MissionControl({ scanId, targetUrl, isReplay, onBack }: 
                 const severity = vuln.severity?.toLowerCase() || 'low'
                 const severityClass =
                   severity === 'critical' ? 'bg-red-500/10 text-red-400 border-red-500/20' :
-                  severity === 'high' ? 'bg-orange-500/10 text-orange-400 border-orange-500/20' :
-                  severity === 'medium' ? 'bg-amber-500/10 text-amber-400 border-amber-500/20' :
-                  'bg-blue-500/10 text-blue-400 border-blue-500/20'
+                    severity === 'high' ? 'bg-orange-500/10 text-orange-400 border-orange-500/20' :
+                      severity === 'medium' ? 'bg-amber-500/10 text-amber-400 border-amber-500/20' :
+                        'bg-blue-500/10 text-blue-400 border-blue-500/20'
 
                 return (
                   <div key={i} className="mb-2 p-3 rounded bg-[#0e0e0e] border border-[#1a1a1a] slide-up hover:border-[#242424] cursor-default transition-colors">
