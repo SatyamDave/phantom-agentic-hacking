@@ -23,7 +23,7 @@ async def run_research(session_id: str, question: str):
             agent_id="orchestrator-main",
             agent_type="orchestrator",
             event_type="agent_started",
-            payload={"message": "Orchestrator activated"},
+            payload={"message": "Orchestrator initialized"},
             timestamp=time.time() * 1000,
         )
 
@@ -32,7 +32,7 @@ async def run_research(session_id: str, question: str):
             agent_id="orchestrator-main",
             agent_type="orchestrator",
             event_type="thinking",
-            payload={"message": f"Analyzing research question: {question[:100]}..."},
+            payload={"message": f"Evaluating research query: {question[:100]}..."},
             timestamp=time.time() * 1000,
         )
 
@@ -56,7 +56,7 @@ async def run_research(session_id: str, question: str):
             agent_id="orchestrator-main",
             agent_type="orchestrator",
             event_type="message_to",
-            payload={"to": "scouts", "message": "Deploying 4 scout agents in parallel"},
+            payload={"to": "scouts", "message": "Dispatching 4 scout agents simultaneously"},
             timestamp=time.time() * 1000,
         )
 
@@ -89,7 +89,7 @@ async def run_research(session_id: str, question: str):
             event_type="message_to",
             payload={
                 "to": "analyst",
-                "message": f"All scouts complete. {len(valid_results)} reports ready for analysis.",
+                "message": f"All scouts finished. {len(valid_results)} reports queued for evaluation.",
             },
             timestamp=time.time() * 1000,
         )
@@ -112,7 +112,7 @@ async def run_research(session_id: str, question: str):
             agent_id="orchestrator-main",
             agent_type="orchestrator",
             event_type="agent_complete",
-            payload={"message": "Research complete. Final recommendation delivered."},
+            payload={"message": "Research finished. Definitive recommendation produced."},
             timestamp=time.time() * 1000,
         )
 

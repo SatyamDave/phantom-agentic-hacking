@@ -709,7 +709,7 @@ Start your {analyzer_name} assessment. What is your opening move?"""
                             resp = await client.request(method, full_url, params=params, headers=req_headers, timeout=10)
                         t_dur = (time.time() - t_start) * 1000
 
-                        # WAF bypass on 403
+                        # Attempt WAF evasion when blocked with 403
                         if resp.status_code == 403:
                             payload_str = json.dumps(body or params, default=str)[:100]
                             bypass_resp = await _waf_bypass(scan_id, client, path, full_url, method, payload_str, analyzer_name, state)
@@ -721,7 +721,7 @@ Start your {analyzer_name} assessment. What is your opening move?"""
 
                         await _emit_http_request(scan_id, method, path, resp.status_code, t_dur, f"ReAct-{analyzer_name}", "")
 
-                        # Record technique result
+                        # Log the technique outcome
                         state.record_technique(
                             f"{method} {path}", analyzer_name,
                             resp.status_code not in (403, 404, 405),
@@ -763,7 +763,7 @@ Start your {analyzer_name} assessment. What is your opening move?"""
 
                         state.record_technique(technique, analyzer_name, resp.status_code == 200, f"{resp.status_code}")
 
-                        # Check for vuln indicators
+                        # Look for vulnerability signatures in the response
                         vuln_found = False
                         body_lower = resp.text.lower()
                         if analyzer_name == "Injection" and any(ind in body_lower for ind in ["sql syntax", "mysql", "sqlite", "postgresql", "database error"]):
@@ -850,11 +850,11 @@ Start your {analyzer_name} assessment. What is your opening move?"""
 
 async def _iterative_deepening(scan_id: str, state: ScanState, attack_surface: AttackSurface,
                                 target_url: str, email: str):
-    """Feature 12: Iterative Deepening — multi-pass scanning where Claude decides what to investigate further.
+    """Feature 12: Iterative Deepening — multi-pass scanning where Claude identifies targets for further investigation.
 
-    After the first pass of analyzers, Claude reviews all findings and observations
-    to identify areas worth deeper investigation (unusual responses, partial vulns,
-    error patterns that suggest further exploitation).
+    Following the initial analyzer pass, Claude examines all findings and observations
+    to pinpoint areas deserving deeper scrutiny (anomalous responses, partial vulnerabilities,
+    error patterns that hint at additional exploitation opportunities).
     """
     if not state.confirmed_vulns and not state.raw_evidence:
         return
@@ -864,7 +864,7 @@ async def _iterative_deepening(scan_id: str, state: ScanState, attack_surface: A
         "evidence_categories": len(state.raw_evidence),
     }, time.time() * 1000)
 
-    # Summarize current state for Claude
+    # Compile current state summary for Claude's review
     vuln_summary = json.dumps([{
         "type": v.get("vulnType"), "endpoint": v.get("endpoint"),
         "severity": v.get("severity"), "verification": v.get("verification", "unverified")
@@ -875,16 +875,16 @@ async def _iterative_deepening(scan_id: str, state: ScanState, attack_surface: A
         "sample": e.get("results", [])[:3]
     } for e in state.raw_evidence], default=str)[:4000]
 
-    system = """You are a senior penetration tester reviewing first-pass scan results.
-Identify targets that deserve deeper investigation. Look for:
-1. Endpoints that returned 500 errors (server-side bugs to exploit)
-2. Partial injection indicators (almost-working payloads to escalate)
-3. Unusual response size/timing differences (blind injection candidates)
-4. Endpoints with weak auth that might have more vulns behind them
-5. Error messages that leak internal paths/technology info
+    system = """You are an experienced penetration tester evaluating initial scan results.
+Determine which targets warrant deeper investigation. Look for:
+1. Endpoints returning 500 errors (server-side flaws to probe further)
+2. Partial injection signals (nearly-successful payloads worth escalating)
+3. Abnormal response size or timing variations (blind injection candidates)
+4. Endpoints with insufficient authentication that may conceal additional vulnerabilities
+5. Error messages revealing internal paths or technology details
 
 Return JSON: {"targets": [{"endpoint": "/path", "method": "GET|POST", "reason": "why investigate", "technique": "what to try", "priority": 1-5}]}
-Max 5 targets. Only include genuinely promising leads."""
+Maximum 5 targets. Only include leads with genuine potential."""
 
     prompt = f"Current vulns: {vuln_summary}\n\nRaw evidence: {evidence_summary}"
 
@@ -912,7 +912,7 @@ Max 5 targets. Only include genuinely promising leads."""
                     "reason": reason[:200], "technique": technique[:100],
                 }, time.time() * 1000)
 
-                # Run a focused ReAct loop on this specific target
+                # Execute a targeted ReAct loop focused on this particular endpoint
                 focused_surface = AttackSurface(
                     endpoints=[{"path": endpoint, "method": method, "params": [], "statusCode": 200}],
                     forms=[], auth_flows=[], api_routes=[], tech_stack=attack_surface.tech_stack,
@@ -935,32 +935,32 @@ Max 5 targets. Only include genuinely promising leads."""
 
 
 async def _adversarial_critique(scan_id: str, state: ScanState, target_url: str):
-    """Feature 14: Adversarial Self-Critique — a skeptic agent challenges each finding.
+    """Feature 14: Adversarial Self-Critique — a skeptical agent scrutinizes every finding.
 
-    A separate Claude instance reviews each confirmed vulnerability and tries to
-    poke holes in it. This eliminates false positives and strengthens real findings.
+    An independent Claude instance evaluates each confirmed vulnerability and attempts to
+    disprove it. This process weeds out false positives and reinforces legitimate findings.
     """
     vulns = state.confirmed_vulns
     if not vulns:
         return
 
     await emit_scan_event(scan_id, "agent_thought", {
-        "thought": f"Adversarial critic reviewing {len(vulns)} findings for false positives..."
+        "thought": f"Adversarial reviewer examining {len(vulns)} findings to identify false positives..."
     }, time.time() * 1000)
 
-    system = """You are a skeptical security reviewer. Your job is to challenge vulnerability findings
-and identify false positives. For each finding, evaluate:
+    system = """You are a critical security auditor. Your role is to question vulnerability findings
+and detect false positives. For each finding, assess:
 
-1. Is the evidence strong enough to confirm this vulnerability?
-2. Could there be an innocent explanation for the observed behavior?
-3. Is the severity correctly classified?
+1. Is the supporting evidence sufficient to validate this vulnerability?
+2. Could there be a benign explanation for the observed behavior?
+3. Is the assigned severity level appropriate?
 
 Return JSON: {"verdict": "CONFIRMED|DOWNGRADE|REJECT", "confidence": 0-100,
 "reasoning": "why", "adjusted_severity": "critical|high|medium|low|null"}
 
-Be rigorous but fair. Real vulnerabilities should be confirmed. Only reject findings
-with clear evidence of false positive (e.g., error messages that are generic framework responses,
-not actual injection indicators)."""
+Be thorough but fair-minded. Genuine vulnerabilities should be upheld. Only reject findings
+where there is clear evidence of a false positive (e.g., error messages that are standard framework responses,
+not true injection indicators)."""
 
     rejected = 0
     downgraded = 0
@@ -1008,11 +1008,11 @@ not actual injection indicators)."""
             print(f"[adversarial-error] vuln {i}: {e}")
             continue
 
-    # Remove rejected vulns
+    # Filter out rejected vulnerabilities
     if rejected > 0:
         state.confirmed_vulns = [v for v in state.confirmed_vulns if v.get("adversarial_verdict") != "rejected"]
 
-    # Recalculate risk score
+    # Recompute the risk score after filtering
     state.risk_score = min(100, sum(
         SEVERITY_WEIGHTS.get(v.get("severity", "medium"), 2)
         for v in state.confirmed_vulns
@@ -1031,17 +1031,17 @@ not actual injection indicators)."""
 
 
 async def _process_delegated_tasks(scan_id: str, state: ScanState, target_url: str, email: str):
-    """Feature 15: Process cross-agent delegated tasks.
+    """Feature 15: Execute cross-agent delegated tasks.
 
-    After all analyzers complete, check the task queue for any tasks that agents
-    delegated to each other and execute them.
+    Once all analyzers have finished, inspect the task queue for any tasks that agents
+    assigned to one another and carry them out.
     """
     tasks = [t for t in state.task_queue if t["status"] == "pending"]
     if not tasks:
         return
 
     await emit_scan_event(scan_id, "agent_thought", {
-        "thought": f"Processing {len(tasks)} cross-agent delegated tasks..."
+        "thought": f"Executing {len(tasks)} inter-agent delegated tasks..."
     }, time.time() * 1000)
 
     async with httpx.AsyncClient(follow_redirects=True, timeout=12,
@@ -1053,9 +1053,9 @@ async def _process_delegated_tasks(scan_id: str, state: ScanState, target_url: s
                 from_agent = task.get("from", "")
                 to_agent = task.get("to", "")
 
-                # Use Claude to interpret and execute the task
-                system = f"""You are the {to_agent} agent. Another agent ({from_agent}) has delegated a task to you.
-Execute the task and return results as JSON:
+                # Have Claude interpret and carry out the task
+                system = f"""You are the {to_agent} agent. A fellow agent ({from_agent}) has assigned a task to you.
+Carry out the task and return results as JSON:
 {{"action": "HTTP", "method": "GET|POST", "url": "full_url", "params": {{}}, "body": {{}}}}
 or {{"action": "SKIP", "reason": "why skip"}}"""
 
@@ -1074,7 +1074,7 @@ or {{"action": "SKIP", "reason": "why skip"}}"""
                     else:
                         resp = await client.request(method, url, params=action.get("params", {}), timeout=10)
 
-                    # Post result as intel
+                    # Share the result as intelligence
                     await state.post_intel(to_agent, "task_result", {
                         "original_task": task_desc[:100],
                         "status": resp.status_code,
@@ -1090,19 +1090,19 @@ or {{"action": "SKIP", "reason": "why skip"}}"""
 
 async def _autonomous_scope_expansion(scan_id: str, state: ScanState, attack_surface: AttackSurface,
                                        target_url: str):
-    """Feature 17: Autonomous Scope Expansion — discover additional attack vectors.
+    """Feature 17: Autonomous Scope Expansion — uncover additional attack vectors.
 
-    After initial analysis, look for related endpoints, API versions, and hidden paths
-    that weren't found during recon. Use findings from confirmed vulns to guide discovery.
+    Following the initial analysis, probe for related endpoints, alternate API versions, and concealed paths
+    that were not identified during reconnaissance. Leverage confirmed vulnerability findings to steer discovery.
     """
     parsed = urlparse(target_url)
     base_url = f"{parsed.scheme}://{parsed.netloc}"
 
     await emit_scan_event(scan_id, "agent_thought", {
-        "thought": "Expanding attack scope — searching for hidden paths, API versions, and related endpoints..."
+        "thought": "Broadening attack scope — probing for concealed paths, alternate API versions, and additional endpoints..."
     }, time.time() * 1000)
 
-    # Common hidden paths to probe
+    # Well-known hidden paths to check
     hidden_paths = [
         "/.env", "/.git/config", "/robots.txt", "/sitemap.xml",
         "/api/swagger.json", "/api/docs", "/api/openapi.json",
@@ -1114,7 +1114,7 @@ async def _autonomous_scope_expansion(scan_id: str, state: ScanState, attack_sur
         "/server-status", "/server-info",
     ]
 
-    # API version discovery based on existing endpoints
+    # Discover alternate API versions by varying version numbers in existing paths
     existing_paths = {ep.get("path", "") for ep in attack_surface.endpoints}
     version_expansions = []
     for path in existing_paths:
@@ -1151,7 +1151,7 @@ async def _autonomous_scope_expansion(scan_id: str, state: ScanState, attack_sur
                 discovered.append(r)
 
     if discovered:
-        # Filter for interesting findings (not just generic 404 pages)
+        # Keep only noteworthy results (exclude generic 404 responses)
         interesting = [d for d in discovered if d["status"] != 404]
         state.expanded_targets.extend([d["path"] for d in interesting])
 
@@ -1162,7 +1162,7 @@ async def _autonomous_scope_expansion(scan_id: str, state: ScanState, attack_sur
                 "size": d.get("size", 0),
             }, time.time() * 1000)
 
-            # High-value discoveries
+            # Flag high-impact discoveries
             if d["path"] in ("/.env", "/.git/config") and d["status"] == 200:
                 await state.add_vuln({
                     "vulnType": "Sensitive File Exposure",
@@ -1189,17 +1189,17 @@ async def _autonomous_scope_expansion(scan_id: str, state: ScanState, attack_sur
                 })
 
         await emit_scan_event(scan_id, "agent_thought", {
-            "thought": f"Scope expansion found {len(interesting)} accessible hidden paths"
+            "thought": f"Scope expansion discovered {len(interesting)} reachable hidden paths"
         }, time.time() * 1000)
 
 
 async def _save_technique_memory(scan_id: str, state: ScanState, target_url: str):
-    """Feature 16: Save technique effectiveness data to Supermemory for future scans."""
+    """Feature 16: Persist technique effectiveness data to Supermemory for use in subsequent scans."""
     if not state.technique_results:
         return
 
     try:
-        # Summarize what worked and what didn't
+        # Compile a summary of successful and unsuccessful techniques
         successful = [t for t in state.technique_results if t["success"]]
         failed = [t for t in state.technique_results if not t["success"]]
 
@@ -1223,7 +1223,7 @@ async def _save_technique_memory(scan_id: str, state: ScanState, target_url: str
             "top_techniques": [t["technique"] for t in successful[:5]],
         }, time.time() * 1000)
 
-        # Save to Supermemory
+        # Persist to Supermemory
         await scan_memory.save_scan_findings(target_url, {
             "scan_id": scan_id,
             "date": datetime.utcnow().isoformat(),
@@ -1237,7 +1237,7 @@ async def _save_technique_memory(scan_id: str, state: ScanState, target_url: str
 
 
 async def run_scan(scan_id: str, target_url: str, email: str):
-    """Execute the full Phantom scan pipeline."""
+    """Run the complete Phantom scanning pipeline from start to finish."""
     start_time = time.time()
     state = ScanState(scan_id, target_url)
 
@@ -1245,23 +1245,23 @@ async def run_scan(scan_id: str, target_url: str, email: str):
         await create_scan_record(scan_id, target_url)
 
         await emit_scan_event(scan_id, "agent_thought", {
-            "thought": "Initializing Phantom scan environment..."
+            "thought": "Setting up Phantom scan environment..."
         }, time.time() * 1000)
 
-        # Phase 0: Sandbox
+        # Phase 0: Sandbox provisioning
         sandbox = await daytona_manager.create_scan_sandbox(scan_id)
 
-        # Phase 1: Memory
+        # Phase 1: Load historical scan context
         memory_context = await scan_memory.load_target_context(target_url)
         if memory_context.confirmed_vulns:
             await emit_scan_event(scan_id, "agent_thought", {
-                "thought": f"Loaded {len(memory_context.confirmed_vulns)} findings from previous scans"
+                "thought": f"Retrieved {len(memory_context.confirmed_vulns)} findings from prior scans"
             }, time.time() * 1000)
 
-        # Phase 2: Reconnaissance
+        # Phase 2: Black-box reconnaissance
         attack_surface = await black_box_recon(target_url, scan_id, memory_context)
 
-        # Emit recon summary with full attack surface stats
+        # Broadcast reconnaissance summary with complete attack surface statistics
         await emit_scan_event(scan_id, "recon_summary", {
             "endpoints": len(attack_surface.endpoints),
             "forms": len(attack_surface.forms),
@@ -1284,7 +1284,7 @@ async def run_scan(scan_id: str, target_url: str, email: str):
 
         if not attack_surface.endpoints:
             await emit_scan_event(scan_id, "agent_thought", {
-                "thought": "No endpoints discovered. Scan cannot continue."
+                "thought": "Zero endpoints found. Unable to proceed with the scan."
             }, time.time() * 1000)
             await update_scan_record(scan_id, status="complete", riskScore=0, vulnCount=0)
             await emit_scan_event(scan_id, "scan_complete", {
@@ -1294,21 +1294,21 @@ async def run_scan(scan_id: str, target_url: str, email: str):
             }, time.time() * 1000)
             return {"scanId": scan_id, "status": "complete", "vulnCount": 0, "riskScore": 0}
 
-        # Phase 2.5: Adaptive Attack Planner — Claude decides what to run
+        # Phase 2.5: Adaptive Attack Planner — Claude selects which analyzers to execute
         analyzers = await _plan_attack_strategy(scan_id, attack_surface, state)
 
-        # Phase 3: Parallel vulnerability analysis — each analyzer streams its own events
+        # Phase 3: Concurrent vulnerability analysis — each analyzer emits its own events independently
         await emit_scan_event(scan_id, "agent_thought", {
-            "thought": f"Launching {len(analyzers)} vulnerability analyzers against {len(attack_surface.endpoints)} endpoints..."
+            "thought": f"Deploying {len(analyzers)} vulnerability analyzers targeting {len(attack_surface.endpoints)} endpoints..."
         }, time.time() * 1000)
 
-        # Recon handoff messages to all analyzers
+        # Send recon handoff notifications to all analyzers
         ep_count = len(attack_surface.endpoints)
         form_count = len(attack_surface.forms)
         analyzer_names = [f"{name} Analyzer" for name, _ in analyzers]
         for aname in analyzer_names:
             await _emit_agent_message(scan_id, "Recon", aname,
-                f"Found {ep_count} endpoints, {form_count} forms. Starting analysis.",
+                f"Discovered {ep_count} endpoints, {form_count} forms. Commencing analysis.",
                 "handoff")
 
         tasks = []
@@ -1317,12 +1317,12 @@ async def run_scan(scan_id: str, target_url: str, email: str):
 
         await asyncio.gather(*tasks, return_exceptions=True)
 
-        # Also check security headers (deep analysis)
+        # Additionally perform deep security header analysis
         await _check_security_headers_deep(attack_surface, state, scan_id, target_url, email)
 
-        # Phase 3.1: ReAct Attack Loops — autonomous multi-turn attack per analyzer
+        # Phase 3.1: ReAct Attack Loops — self-directed multi-turn attacks for each analyzer
         await emit_scan_event(scan_id, "agent_thought", {
-            "thought": "Launching ReAct autonomous attack loops for deeper exploitation..."
+            "thought": "Initiating ReAct autonomous attack loops for in-depth exploitation..."
         }, time.time() * 1000)
         react_analyzers = [name for name, _ in analyzers if name in ("Injection", "XSS", "Auth")]
         react_tasks = [
@@ -1331,7 +1331,7 @@ async def run_scan(scan_id: str, target_url: str, email: str):
         ]
         await asyncio.gather(*react_tasks, return_exceptions=True)
 
-        # Phase 3.15: Process delegated tasks from cross-agent communication
+        # Phase 3.15: Handle delegated tasks from inter-agent communication
         try:
             await _process_delegated_tasks(scan_id, state, target_url, email)
         except Exception as e:

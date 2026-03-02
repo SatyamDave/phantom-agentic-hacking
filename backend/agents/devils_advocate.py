@@ -28,11 +28,11 @@ class DevilsAdvocateAgent(BaseAgent):
 
     async def run(self, question: str, analysis: dict) -> dict:
         await self.start()
-        await self.think("Examining the analyst's recommendation for weaknesses...")
+        await self.think("Probing the analyst's recommendation for vulnerabilities...")
 
         analyst_text = analysis.get("analysis", "")
 
-        await self.think("Constructing counter-arguments...")
+        await self.think("Formulating opposing viewpoints...")
 
         prompt = f"""Research Question: {question}
 
@@ -45,13 +45,13 @@ Scrutinize this analysis. Expose vulnerabilities, formulate objections, identify
             counterpoint = call_sonnet(prompt, system=DEVILS_ADVOCATE_SYSTEM)
 
             await self.emit("analysis", {
-                "message": "Counter-arguments prepared",
+                "message": "Opposing arguments assembled",
                 "analysis": counterpoint[:500],
             })
 
-            await self.send_message("analyst", "Counter-arguments submitted")
-            await self.send_message("synthesizer", "Devil's advocate review complete")
-            await self.complete("Counter-arguments and risk analysis complete")
+            await self.send_message("analyst", "Objections have been filed")
+            await self.send_message("synthesizer", "Devil's advocate evaluation done")
+            await self.complete("Objections and risk assessment finalized")
 
             return {
                 "agent_type": self.agent_type,

@@ -27,9 +27,9 @@ class AnalystAgent(BaseAgent):
 
     async def run(self, question: str, scout_results: list[dict]) -> dict:
         await self.start()
-        await self.think("Comparing findings across all scout reports...")
+        await self.think("Cross-referencing data from every scout report...")
 
-        await self.send_message("synthesizer", "Beginning cross-source analysis")
+        await self.send_message("synthesizer", "Initiating multi-source correlation")
 
         # Assemble scout reports into text
         scout_text = ""
@@ -52,12 +52,12 @@ Examine every scout report. Detect recurring themes, conflicting data, and the m
             analysis = call_sonnet(prompt, system=ANALYST_SYSTEM)
 
             await self.emit("analysis", {
-                "message": "Cross-source analysis complete",
+                "message": "Multi-source evaluation finished",
                 "analysis": analysis[:500],
             })
 
-            await self.send_message("devils_advocate", "Analysis ready for review")
-            await self.complete("Analysis complete — identified patterns across all sources")
+            await self.send_message("devils_advocate", "Analysis prepared for scrutiny")
+            await self.complete("Analysis finished — detected patterns spanning all sources")
 
             return {
                 "agent_type": self.agent_type,

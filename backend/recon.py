@@ -857,8 +857,8 @@ async def _probe_path(client, base_url: str, path: str, surface: AttackSurface, 
     full_url = urljoin(base_url, path)
     try:
         resp = await client.get(full_url, timeout=8)
-        # Only consider successful or auth-protected responses as existing
-        # 403 on probe paths usually means WAF/CDN blocking, not a real endpoint
+        # Treat successful and auth-gated responses as valid endpoints
+        # A 403 on probed paths typically indicates WAF/CDN interference, not a genuine endpoint
         if resp.status_code in (200, 201, 301, 302, 303, 307, 308, 401):
             ep = {
                 "path": path,
@@ -877,7 +877,7 @@ async def _probe_path(client, base_url: str, path: str, surface: AttackSurface, 
                     "statusCode": resp.status_code,
                 }, time.time() * 1000)
 
-            # If JSON, add as API route
+            # Classify JSON-responding paths as API routes
             ct = resp.headers.get("content-type", "")
             if "application/json" in ct:
                 surface.api_routes.append({"method": "GET", "path": path, "params": []})

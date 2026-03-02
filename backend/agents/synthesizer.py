@@ -42,12 +42,12 @@ class SynthesizerAgent(BaseAgent):
 
     async def run(self, question: str, analysis: dict, counterpoint: dict) -> dict:
         await self.start()
-        await self.think("Synthesizing all perspectives into final recommendation...")
+        await self.think("Integrating all viewpoints into a definitive recommendation...")
 
         analyst_text = analysis.get("analysis", "")
         counter_text = counterpoint.get("counterpoint", "")
 
-        await self.think("Weighing evidence against counter-arguments...")
+        await self.think("Balancing supporting evidence with opposing arguments...")
 
         prompt = f"""Research Question: {question}
 
@@ -63,12 +63,12 @@ Combine every perspective into a unified, well-balanced recommendation. Respond 
             recommendation = call_sonnet(prompt, system=SYNTHESIZER_SYSTEM)
 
             await self.emit("recommendation", {
-                "message": "Final recommendation ready",
+                "message": "Conclusive recommendation prepared",
                 "recommendation": recommendation,
             })
 
-            await self.send_message("orchestrator", "Final synthesis complete")
-            await self.complete("Final recommendation delivered")
+            await self.send_message("orchestrator", "Synthesis process concluded")
+            await self.complete("Definitive recommendation dispatched")
 
             return {
                 "agent_type": self.agent_type,
