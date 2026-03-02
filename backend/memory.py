@@ -1,4 +1,4 @@
-"""Supermemory integration — persistent memory across scan runs per target."""
+"""Persistent scan context store — maintains cross-session knowledge for each target via Supermemory."""
 
 import os
 import json
@@ -21,7 +21,7 @@ class TargetContext:
     last_scan_date: Optional[str] = None
 
     def to_prompt_context(self) -> str:
-        """Format for injection into recon agent's system prompt."""
+        """Render as text suitable for embedding in the recon agent's system context."""
         if not self.confirmed_vulns and not self.clean_endpoints:
             return f"No previous scan data for {self.hostname}. This is a fresh target."
 
@@ -51,13 +51,13 @@ class TargetContext:
 
 
 class ScanMemory:
-    """Manages persistent scan context using Supermemory."""
+    """Handles loading and saving scan context through the Supermemory API."""
 
     def __init__(self):
         self.api_key = SUPERMEMORY_API_KEY
 
     async def load_target_context(self, url: str) -> TargetContext:
-        """Load previous scan findings for this target."""
+        """Retrieve prior scan results for the given target from Supermemory."""
         hostname = urlparse(url).hostname or url
         ctx = TargetContext(hostname=hostname)
 
@@ -96,7 +96,7 @@ class ScanMemory:
         return ctx
 
     async def save_scan_findings(self, url: str, findings: dict):
-        """Persist scan findings for next run."""
+        """Store scan results in Supermemory for use in subsequent scans."""
         hostname = urlparse(url).hostname or url
 
         if not self.api_key:

@@ -1,4 +1,4 @@
-"""AWS Bedrock Claude API wrapper with single-turn and multi-turn (ReAct) support."""
+"""Claude model client via AWS Bedrock — supports both one-shot calls and iterative conversation sessions."""
 
 import os
 import json
@@ -24,7 +24,7 @@ def _get_client():
 
 
 def call_haiku(prompt: str, system: str = "") -> str:
-    """Call Claude Haiku via Bedrock Converse API for fast, cheap tasks."""
+    """Invoke Claude Haiku through Bedrock Converse for lightweight, low-latency requests."""
     client = _get_client()
 
     messages = [{"role": "user", "content": [{"text": prompt}]}]
@@ -41,7 +41,7 @@ def call_haiku(prompt: str, system: str = "") -> str:
 
 
 def call_sonnet(prompt: str, system: str = "") -> str:
-    """Call Claude Sonnet via Bedrock Converse API for complex reasoning tasks."""
+    """Invoke Claude Sonnet through Bedrock Converse for advanced analytical tasks."""
     client = _get_client()
 
     messages = [{"role": "user", "content": [{"text": prompt}]}]
@@ -58,10 +58,10 @@ def call_sonnet(prompt: str, system: str = "") -> str:
 
 
 class ReActSession:
-    """Multi-turn conversation session for ReAct (Observe→Think→Act) loops.
+    """Stateful conversation manager for iterative reasoning cycles.
 
-    Maintains message history across turns so Claude can reason about
-    previous observations and escalate attack strategies iteratively.
+    Preserves message history between turns, allowing the model to build on
+    prior observations and progressively refine its attack approach.
     """
 
     def __init__(self, system: str, model: str = "haiku", max_turns: int = 10):
@@ -73,7 +73,7 @@ class ReActSession:
         self.turn_count = 0
 
     def send(self, user_message: str) -> str:
-        """Send a message and get a response, maintaining conversation history."""
+        """Submit a message and receive a reply while preserving the full dialogue."""
         if self.turn_count >= self.max_turns:
             return '{"action": "STOP", "reasoning": "Maximum turns reached"}'
 
@@ -97,11 +97,11 @@ class ReActSession:
         return assistant_text
 
     def inject_observation(self, observation: str) -> str:
-        """Shorthand: inject an observation and get the next action."""
+        """Convenience method: feed an observation and retrieve the next planned action."""
         return self.send(f"OBSERVATION:\n{observation}")
 
     def get_history_summary(self) -> str:
-        """Return a compact summary of the conversation for logging."""
+        """Produce a condensed view of recent exchanges for diagnostic logging."""
         turns = []
         for msg in self.messages:
             role = msg["role"]

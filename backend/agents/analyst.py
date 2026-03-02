@@ -1,25 +1,25 @@
-"""Analyst agent — compares all scout findings and identifies patterns."""
+"""Analyst agent — correlates scout reports to uncover trends and inconsistencies."""
 
 from agents.base import BaseAgent
 from bedrock_client import call_sonnet
 
-ANALYST_SYSTEM = """You are a research analyst agent. You receive findings from multiple scout agents who searched different sources (web, news, social media, academic).
+ANALYST_SYSTEM = """You are a research analyst agent. You receive reports from several scout agents that examined distinct channels (web, news, social media, academic).
 
-Your job is to:
-1. Cross-reference findings across all sources
-2. Identify patterns, consensus, and contradictions
-3. Assess the strength of evidence for each claim
-4. Highlight the most important insights
-5. Flag any gaps in the research
+Your responsibilities are to:
+1. Compare and cross-check findings from every source
+2. Surface recurring themes, areas of agreement, and points of conflict
+3. Evaluate how robust the evidence is behind each assertion
+4. Emphasize the most significant takeaways
+5. Note any areas where information is missing or incomplete
 
-Output a structured analysis with:
-- **Key Patterns**: What do multiple sources agree on?
-- **Contradictions**: Where do sources disagree?
-- **Strongest Evidence**: Claims backed by the best sources
-- **Knowledge Gaps**: What couldn't we find?
-- **Top Recommendation**: Based on the evidence, what's the best answer?
+Produce a structured analysis containing:
+- **Key Patterns**: Which conclusions are supported by multiple sources?
+- **Contradictions**: On what points do sources diverge?
+- **Strongest Evidence**: Which assertions have the most credible backing?
+- **Knowledge Gaps**: What remains unanswered?
+- **Top Recommendation**: Given all evidence, what is the optimal conclusion?
 
-Be rigorous and evidence-based. Cite which scout source supports each claim."""
+Maintain strict analytical rigor and attribute each claim to its originating scout source."""
 
 
 class AnalystAgent(BaseAgent):
@@ -31,7 +31,7 @@ class AnalystAgent(BaseAgent):
 
         await self.send_message("synthesizer", "Beginning cross-source analysis")
 
-        # Format scout results
+        # Assemble scout reports into text
         scout_text = ""
         for result in scout_results:
             source = result.get("source", "Unknown")
@@ -46,7 +46,7 @@ class AnalystAgent(BaseAgent):
 Scout Findings:
 {scout_text}
 
-Analyze all scout findings. Identify patterns, contradictions, and the strongest evidence. Provide your top recommendation."""
+Examine every scout report. Detect recurring themes, conflicting data, and the most compelling evidence. Deliver your primary recommendation."""
 
         try:
             analysis = call_sonnet(prompt, system=ANALYST_SYSTEM)

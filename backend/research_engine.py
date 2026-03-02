@@ -1,4 +1,4 @@
-"""Research engine — orchestrates the parallel research swarm."""
+"""Research engine — coordinates the concurrent multi-agent research pipeline."""
 
 import asyncio
 import time
@@ -11,13 +11,13 @@ from agents.analyst import AnalystAgent
 from agents.devils_advocate import DevilsAdvocateAgent
 from agents.synthesizer import SynthesizerAgent
 
-ORCHESTRATOR_SYSTEM = """You are a research orchestrator. Given a user's research question, briefly describe your plan for investigating it. Mention which sources would be most valuable (web, news, social media, academic). Keep it to 2-3 sentences."""
+ORCHESTRATOR_SYSTEM = """You are a research coordinator. When presented with a user's research query, outline your strategy for exploring it. Indicate which channels would yield the most useful information (web, news, social media, academic). Limit your response to 2-3 sentences."""
 
 
 async def run_research(session_id: str, question: str):
-    """Run the full research pipeline."""
+    """Execute the complete end-to-end research workflow."""
     try:
-        # Phase 1: Orchestrator plans the research
+        # Phase 1: Orchestrator formulates the research strategy
         await emit_agent_event(
             session_id=session_id,
             agent_id="orchestrator-main",
@@ -36,7 +36,7 @@ async def run_research(session_id: str, question: str):
             timestamp=time.time() * 1000,
         )
 
-        # Get orchestrator's plan
+        # Retrieve the orchestrator's investigation plan
         plan = call_haiku(
             f"Research question: {question}\n\nDescribe your research plan.",
             system=ORCHESTRATOR_SYSTEM,
@@ -60,7 +60,7 @@ async def run_research(session_id: str, question: str):
             timestamp=time.time() * 1000,
         )
 
-        # Phase 2: Fan out scouts in parallel
+        # Phase 2: Launch all scouts concurrently
         web_scout = WebScout(session_id)
         news_scout = NewsScout(session_id)
         social_scout = SocialScout(session_id)
@@ -74,7 +74,7 @@ async def run_research(session_id: str, question: str):
             return_exceptions=True,
         )
 
-        # Filter out exceptions
+        # Remove failed results
         valid_results = []
         for result in scout_results:
             if isinstance(result, Exception):
@@ -94,19 +94,19 @@ async def run_research(session_id: str, question: str):
             timestamp=time.time() * 1000,
         )
 
-        # Phase 3: Analyst compares findings
+        # Phase 3: Analyst cross-references all findings
         analyst = AnalystAgent(session_id)
         analysis = await analyst.run(question, valid_results)
 
-        # Phase 4: Devil's advocate argues against
+        # Phase 4: Devil's advocate contests the conclusions
         devils_advocate = DevilsAdvocateAgent(session_id)
         counterpoint = await devils_advocate.run(question, analysis)
 
-        # Phase 5: Synthesizer produces final recommendation
+        # Phase 5: Synthesizer generates the definitive recommendation
         synthesizer = SynthesizerAgent(session_id)
         recommendation = await synthesizer.run(question, analysis, counterpoint)
 
-        # Complete
+        # Finalize
         await emit_agent_event(
             session_id=session_id,
             agent_id="orchestrator-main",

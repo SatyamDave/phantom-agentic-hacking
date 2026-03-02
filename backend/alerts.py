@@ -1,4 +1,4 @@
-"""AgentMail integration — critical alerts and report delivery."""
+"""Email notification service — sends vulnerability alerts and final reports via AgentMail."""
 
 import os
 import httpx
@@ -10,7 +10,7 @@ AGENTMAIL_REPORT_TO = os.getenv("AGENTMAIL_REPORT_TO", "")
 
 
 async def send_critical_alert(vuln: dict, recipient: str | None = None):
-    """Send immediate alert when a critical/high vuln is confirmed mid-scan."""
+    """Dispatch an urgent notification when a critical or high-severity vulnerability is confirmed during scanning."""
     to = recipient or AGENTMAIL_REPORT_TO
     if not to or not AGENTMAIL_API_KEY:
         print(f"[agentmail-skip] No API key or recipient. Vuln: {vuln.get('vulnType')}")
@@ -36,7 +36,7 @@ Scan is continuing. Full report will follow on completion.
 
 
 async def send_report(report_markdown: str, target_url: str, recipient: str | None = None):
-    """Send final pentest report via email."""
+    """Deliver the completed penetration test report by email."""
     to = recipient or AGENTMAIL_REPORT_TO
     if not to or not AGENTMAIL_API_KEY:
         print(f"[agentmail-skip] No API key or recipient. Report not sent.")
@@ -47,7 +47,7 @@ async def send_report(report_markdown: str, target_url: str, recipient: str | No
 
 
 async def _send_email(to: str, subject: str, body: str):
-    """Send email via AgentMail API."""
+    """Transmit an email through the AgentMail API."""
     async with httpx.AsyncClient() as client:
         try:
             resp = await client.post(

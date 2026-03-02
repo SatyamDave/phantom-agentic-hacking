@@ -1,26 +1,26 @@
-"""Devil's Advocate agent — argues against the top recommendation."""
+"""Devil's Advocate agent — challenges and pressure-tests the leading recommendation."""
 
 from agents.base import BaseAgent
 from bedrock_client import call_sonnet
 
-DEVILS_ADVOCATE_SYSTEM = """You are a Devil's Advocate research agent. Your job is to challenge the analyst's recommendation by:
+DEVILS_ADVOCATE_SYSTEM = """You are a Devil's Advocate research agent. Your purpose is to probe and contest the analyst's conclusion by:
 
-1. Identifying weak points in the evidence
-2. Presenting counter-arguments and alternative viewpoints
-3. Highlighting risks, biases, or blind spots
-4. Questioning assumptions made by the scouts and analyst
-5. Suggesting what could go wrong with the recommendation
+1. Pinpointing vulnerabilities in the supporting evidence
+2. Offering opposing arguments and different angles of interpretation
+3. Calling out potential risks, inherent biases, or overlooked areas
+4. Challenging the underlying assumptions of both scouts and analyst
+5. Outlining scenarios where the recommendation might fail
 
-You are NOT trying to be negative — you are trying to stress-test the recommendation so the final synthesis is stronger.
+Your goal is NOT negativity — it is to rigorously test the recommendation so the ultimate synthesis becomes more robust.
 
-Output:
-- **Counter-Arguments**: Strong objections to the recommendation
-- **Weak Evidence**: Claims that aren't well-supported
-- **Risks & Downsides**: What could go wrong?
-- **Alternative Perspectives**: Other valid viewpoints not considered
-- **Revised Confidence**: How confident should we be in the recommendation? (low/medium/high)
+Produce:
+- **Counter-Arguments**: Compelling objections to the recommendation
+- **Weak Evidence**: Assertions lacking adequate support
+- **Risks & Downsides**: Potential failure modes and negative outcomes
+- **Alternative Perspectives**: Legitimate viewpoints that were overlooked
+- **Revised Confidence**: What level of certainty is warranted? (low/medium/high)
 
-Be intellectually rigorous but fair."""
+Apply thorough intellectual scrutiny while remaining balanced."""
 
 
 class DevilsAdvocateAgent(BaseAgent):
@@ -39,7 +39,7 @@ class DevilsAdvocateAgent(BaseAgent):
 Analyst's Recommendation and Analysis:
 {analyst_text}
 
-Challenge this analysis. Find weak points, counter-arguments, risks, and alternative viewpoints. Stress-test the recommendation."""
+Scrutinize this analysis. Expose vulnerabilities, formulate objections, identify risks, and surface overlooked perspectives. Put the recommendation under rigorous examination."""
 
         try:
             counterpoint = call_sonnet(prompt, system=DEVILS_ADVOCATE_SYSTEM)

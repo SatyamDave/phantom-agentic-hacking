@@ -1,7 +1,7 @@
-"""Black-box recon agent — Browser Use powered attack surface discovery.
+"""Black-box reconnaissance module — Browser Use driven attack surface mapping.
 
-Uses a browser-based crawl agent that discovers endpoints, forms, auth flows,
-and API routes by interacting with the live application. No source code needed.
+Employs a browser-driven crawl agent to identify endpoints, forms, authentication workflows,
+and API routes through direct interaction with the running application. No access to source code required.
 """
 
 import os
@@ -37,7 +37,7 @@ class AttackSurface:
     _seen_paths: set = field(default_factory=set, repr=False)
 
     def add_endpoint(self, ep: dict) -> bool:
-        """Add endpoint, return True if new."""
+        """Register an endpoint; returns True if it was not previously seen."""
         key = f"{ep.get('method','GET')}:{ep.get('path','/')}"
         if key in self._seen_paths:
             return False
@@ -51,8 +51,8 @@ async def black_box_recon(
     scan_id: str,
     memory_context: Optional[TargetContext] = None,
 ) -> AttackSurface:
-    """Run black-box recon. Uses Browser Use Cloud API, falls back to HTTP crawl."""
-    # Ensure URL has protocol
+    """Perform black-box reconnaissance. Leverages Browser Use Cloud API with HTTP crawl as fallback."""
+    # Prepend protocol if missing
     if not url.startswith("http://") and not url.startswith("https://"):
         url = "https://" + url
 
@@ -66,14 +66,14 @@ async def black_box_recon(
                        f"{len(memory_context.clean_endpoints)} clean endpoints"
         }, time.time() * 1000)
 
-    # Start HTTP crawl and subdomain enumeration concurrently
+    # Run HTTP crawl and subdomain discovery in parallel
     http_result, subdomain_result = await asyncio.gather(
         _http_crawl(url, scan_id),
         _enumerate_subdomains(url, scan_id),
         return_exceptions=True,
     )
 
-    # Merge results
+    # Consolidate results into a single surface
     merged = AttackSurface()
 
     async def _merge_surface(result):
@@ -100,18 +100,18 @@ async def black_box_recon(
 
     await _merge_surface(http_result)
 
-    # Merge subdomain results
+    # Incorporate subdomain discoveries
     if isinstance(subdomain_result, list):
         merged.subdomains.extend(subdomain_result)
     elif isinstance(subdomain_result, AttackSurface):
         await _merge_surface(subdomain_result)
 
-    # Start Browser Use in background — results will enrich the surface later
+    # Launch Browser Use asynchronously — its findings will supplement the surface
     browser_task = None
     if BROWSER_USE_API_KEY:
         browser_task = asyncio.create_task(_browser_use_crawl(url, scan_id, memory_context))
 
-        # Give Browser Use up to 60 seconds to finish, then proceed without it
+        # Allow Browser Use a maximum of 60 seconds; continue with HTTP results if it exceeds that
         try:
             bu_result = await asyncio.wait_for(browser_task, timeout=60)
             await _merge_surface(bu_result)
@@ -132,7 +132,7 @@ async def black_box_recon(
 
 
 async def _probe_subdomain(client: httpx.AsyncClient, subdomain: str, base_domain: str, scheme: str) -> dict | None:
-    """Probe a single subdomain with a HEAD request."""
+    """Check whether a single subdomain is reachable via a HEAD request."""
     url = f"{scheme}://{subdomain}.{base_domain}"
     try:
         resp = await client.head(url, timeout=5)
@@ -149,15 +149,15 @@ async def _probe_subdomain(client: httpx.AsyncClient, subdomain: str, base_domai
 
 
 async def _enumerate_subdomains(url: str, scan_id: str) -> list:
-    """Enumerate common subdomains via parallel HEAD requests."""
+    """Discover common subdomains by issuing concurrent HEAD requests."""
     parsed = urlparse(url)
     base_domain = parsed.hostname or ""
     scheme = parsed.scheme or "https"
 
-    # Skip if already a subdomain or IP
+    # Bail out for IPs or domains that are already subdomains
     if not base_domain or base_domain.count('.') < 1:
         return []
-    # Don't enumerate subdomains of IPs
+    # Skip subdomain enumeration for IP addresses
     if re.match(r'^\d+\.\d+\.\d+\.\d+$', base_domain):
         return []
 
@@ -174,7 +174,7 @@ async def _enumerate_subdomains(url: str, scan_id: str) -> list:
     alive = []
     async with httpx.AsyncClient(follow_redirects=True, verify=False,
                                    headers={"User-Agent": "Mozilla/5.0 Phantom/1.0"}) as client:
-        # Probe in batches of 10
+        # Test in groups of 10
         for i in range(0, len(prefixes), 10):
             batch = prefixes[i:i+10]
             tasks = [_probe_subdomain(client, prefix, base_domain, scheme) for prefix in batch]
@@ -204,7 +204,7 @@ async def _browser_use_crawl(
     scan_id: str,
     memory_context: Optional[TargetContext] = None,
 ) -> AttackSurface:
-    """Crawl target using Browser Use Cloud API."""
+    """Explore the target application via the Browser Use Cloud API."""
 
     memory_prompt = ""
     if memory_context:
@@ -277,7 +277,7 @@ Be thorough. Click everything. Map everything."""
                 "thought": f"Browser Use task started (ID: {task_id}). Crawling..."
             }, time.time() * 1000)
 
-            # Poll for completion
+            # Wait for task to finish by polling status
             last_step_count = 0
             for poll_i in range(180):  # Max 15 minutes
                 await asyncio.sleep(5)
@@ -296,11 +296,11 @@ Be thorough. Click everything. Map everything."""
 
                 status = status_data.get("status", "")
 
-                # Stream per-step screenshots and thoughts (BU v2: steps[].screenshotUrl)
+                # Relay per-step screenshots and agent reasoning (BU v2: steps[].screenshotUrl)
                 steps = status_data.get("steps", []) or status_data.get("logs", [])
                 if len(steps) > last_step_count:
                     for step in steps[last_step_count:]:
-                        # Screenshot lives on each step in BU v2
+                        # In BU v2, the screenshot is attached to each individual step
                         screenshot_url = (
                             step.get("screenshotUrl")
                             or step.get("screenshot_url")
@@ -312,7 +312,7 @@ Be thorough. Click everything. Map everything."""
                                 "step": last_step_count + 1,
                             }, time.time() * 1000)
 
-                        # Action caption for the feed label
+                        # Extract a descriptive caption for the live feed
                         thought = (
                             step.get("nextGoal")
                             or step.get("text")
@@ -354,13 +354,13 @@ Be thorough. Click everything. Map everything."""
 
 
 def _parse_browser_output(output: str) -> AttackSurface:
-    """Parse Browser Use agent output into AttackSurface."""
+    """Convert raw Browser Use agent output into a structured AttackSurface object."""
     surface = AttackSurface()
     if not output:
         return surface
 
     try:
-        # Extract JSON from possibly wrapped output
+        # Locate and parse JSON from potentially wrapped output text
         json_start = output.find("{")
         json_end = output.rfind("}") + 1
         if json_start >= 0 and json_end > json_start:
@@ -381,7 +381,7 @@ def _parse_browser_output(output: str) -> AttackSurface:
 
 
 async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
-    """HTTP-based crawl — direct requests to discover endpoints."""
+    """HTTP-driven crawl — uses direct requests to map available endpoints."""
     surface = AttackSurface()
     visited = set()
     to_visit = [url]
@@ -397,7 +397,7 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
         headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Phantom/1.0"}
     ) as client:
 
-        # Phase 1: Crawl from root
+        # Phase 1: Traverse the site starting from the root URL
         while to_visit and len(visited) < 100:
             current_url = to_visit.pop(0)
             if current_url in visited:
@@ -431,7 +431,7 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
                     "statusCode": resp.status_code,
                 }, time.time() * 1000)
 
-            # Collect security headers from first response
+            # Capture security headers from the initial response
             if not surface.headers:
                 for h in ["server", "x-powered-by", "x-frame-options",
                            "content-security-policy", "strict-transport-security",
@@ -441,7 +441,7 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
                     if val:
                         surface.headers[h] = val
 
-            # Collect per-endpoint security headers
+            # Record security headers for this specific endpoint
             sec_headers = {}
             for h in ["strict-transport-security", "x-content-type-options",
                        "x-frame-options", "content-security-policy",
@@ -451,7 +451,7 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
                     sec_headers[h] = val
             surface.endpoint_headers[path] = sec_headers
 
-            # Detect tech stack
+            # Identify the technology stack
             if not surface.tech_stack:
                 server = resp.headers.get("server", "")
                 powered_by = resp.headers.get("x-powered-by", "")
@@ -472,17 +472,17 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
                 elif "svelte" in body_lower:
                     surface.tech_stack["frontend"] = "Svelte"
 
-                # Check for meta tags
+                # Look for generator meta tags
                 generator = re.search(r'<meta[^>]*name=["\']generator["\'][^>]*content=["\']([^"\']+)', body, re.I)
                 if generator:
                     surface.tech_stack["generator"] = generator.group(1)
 
-            # Collect cookies
+            # Gather cookies from response headers
             for cookie_header in resp.headers.get_list("set-cookie"):
                 name = cookie_header.split("=")[0].strip()
                 surface.cookies[name] = cookie_header
 
-            # Extract links (skip static assets)
+            # Pull out hyperlinks (ignoring static resources)
             skip_ext = {'.js', '.css', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico',
                         '.woff', '.woff2', '.ttf', '.eot', '.map', '.webp', '.avif'}
             links = re.findall(r'href=["\']([^"\'#]+)["\']', body)
@@ -501,7 +501,7 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
                 if link_parsed.hostname == base.hostname and full_url not in visited:
                     to_visit.append(full_url)
 
-            # Extract forms (more robust regex)
+            # Parse HTML form elements (using enhanced regex)
             form_blocks = re.finditer(r'<form([^>]*)>(.*?)</form>', body, re.DOTALL | re.I)
             for form_match in form_blocks:
                 attrs = form_match.group(1)
@@ -529,7 +529,7 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
                     }
                     surface.forms.append(form)
 
-                    # Record as POST endpoint too
+                    # Also register the form target as a POST endpoint
                     if method == "POST":
                         surface.add_endpoint({
                             "path": urlparse(urljoin(current_url, action)).path,
@@ -538,7 +538,7 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
                             "source": "form",
                         })
 
-                    # Detect auth flows
+                    # Identify authentication workflows from form fields
                     field_names = [f["name"].lower() for f in fields]
                     if "password" in field_names or "passwd" in field_names:
                         flow_type = "login"
@@ -551,7 +551,7 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
                             "fields": field_names,
                         })
 
-            # Extract API routes from inline scripts and link tags
+            # Discover API routes referenced in inline scripts and link elements
             api_patterns = re.findall(r'["\'](/api[^"\']*)["\']', body)
             api_patterns += re.findall(r'["\'](/v\d+/[^"\']*)["\']', body)
             api_patterns += re.findall(r'["\'](/rest/[^"\']*)["\']', body)
@@ -563,16 +563,16 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
                         "path": api_path,
                         "params": [],
                     })
-                    # Also add as endpoint
+                    # Register as a regular endpoint too
                     surface.add_endpoint({
                         "path": api_path,
                         "method": "GET",
                         "source": "script",
                     })
 
-        # Phase 2: Probe common paths (including REST API patterns for SPAs)
+        # Phase 2: Check well-known paths (including REST API patterns typical in SPAs)
         common_paths = [
-            # General
+            # Common paths
             "/api", "/api/v1", "/api/v2", "/admin", "/login", "/register",
             "/signup", "/signin", "/auth", "/oauth", "/callback",
             "/docs", "/swagger", "/swagger-ui", "/graphql", "/graphiql",
@@ -582,7 +582,7 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
             "/api/users", "/api/auth", "/api/config", "/api/health",
             "/debug", "/trace", "/metrics", "/prometheus",
             "/_next/data", "/manifest.json", "/asset-manifest.json",
-            # REST API resource enumeration (SPAs hide these behind JS)
+            # REST API resource paths (often hidden behind JavaScript in SPAs)
             "/rest/user/login", "/rest/user/register", "/rest/user/whoami",
             "/rest/user/change-password", "/rest/user/reset-password",
             "/rest/user/authentication-details",
@@ -596,19 +596,19 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
             "/api/SecurityAnswers", "/api/Quantitys",
             "/profile", "/accounting", "/administration",
             "/api/Challenges", "/api/Deliverys",
-            # Common REST patterns
+            # Typical REST endpoint structures
             "/api/accounts", "/api/account", "/api/sessions", "/api/tokens",
             "/api/settings", "/api/preferences", "/api/notifications",
             "/api/search", "/api/upload", "/api/files", "/api/images",
             "/api/comments", "/api/reviews", "/api/orders", "/api/payments",
             "/api/admin", "/api/admin/users", "/api/admin/config",
-            # Common auth endpoints
+            # Frequently used authentication endpoints
             "/auth/login", "/auth/register", "/auth/token", "/auth/refresh",
             "/user/login", "/user/register", "/users/login", "/users/register",
             "/account/login", "/account/register",
             "/v1/auth/login", "/v1/auth/register",
             "/v1/users", "/v1/products", "/v1/orders",
-            # Sensitive files
+            # Potentially exposed configuration and data files
             "/ftp", "/backup", "/dump.sql", "/database.sql",
             "/config.json", "/config.yml", "/application.yml",
             "/.git/config", "/.git/HEAD",
@@ -619,7 +619,7 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
             "thought": f"Probing {len(common_paths)} common paths..."
         }, time.time() * 1000)
 
-        # Probe in parallel batches of 10
+        # Test paths concurrently in groups of 10
         for i in range(0, len(common_paths), 10):
             batch = common_paths[i:i+10]
             probe_tasks = []
@@ -631,14 +631,14 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
             if probe_tasks:
                 await asyncio.gather(*probe_tasks, return_exceptions=True)
 
-        # Phase 3: JS route discovery and form submission (Feature 4)
+        # Phase 3: JavaScript route extraction and form submission testing (Feature 4)
         await asyncio.gather(
             _discover_js_routes(client, url, scan_id, surface),
             _submit_forms(client, url, scan_id, surface),
             return_exceptions=True,
         )
 
-        # Phase 4: Auto-detect auth endpoints and API routes from discovered paths
+        # Phase 4: Automatically infer auth endpoints and API routes from collected paths
         _detect_auth_flows_from_paths(surface, url)
         _detect_api_routes_from_endpoints(surface)
 
@@ -650,16 +650,16 @@ async def _http_crawl(url: str, scan_id: str) -> AttackSurface:
 
 
 async def _discover_js_routes(client: httpx.AsyncClient, target_url: str, scan_id: str, surface: AttackSurface):
-    """Feature 4: Parse JS files for route definitions to discover hidden endpoints."""
-    # Collect JS file URLs from discovered endpoints
+    """Feature 4: Analyze JavaScript files for route declarations to uncover hidden endpoints."""
+    # Build a set of JavaScript file URLs from known endpoints
     js_urls = set()
     base = urlparse(target_url)
 
-    # Fetch the main page to find script tags
+    # Load the main page to locate script tag references
     try:
         resp = await client.get(target_url, timeout=10)
         body = resp.text
-        # Find script src attributes
+        # Extract src attributes from script elements
         script_srcs = re.findall(r'<script[^>]*src=["\']([^"\']+)["\']', body, re.I)
         for src in script_srcs:
             if src.endswith('.js') or '.js?' in src:
@@ -698,11 +698,11 @@ async def _discover_js_routes(client: httpx.AsyncClient, target_url: str, scan_i
             for pattern in route_patterns:
                 matches = re.findall(pattern, js_text)
                 for match in matches:
-                    # Handle tuple results from groups
+                    # Account for tuple matches from capture groups
                     route = match[-1] if isinstance(match, tuple) else match
                     if not route or not route.startswith('/'):
                         continue
-                    # Skip static assets
+                    # Ignore static resource files
                     if any(route.endswith(ext) for ext in ('.js', '.css', '.png', '.jpg', '.svg', '.ico')):
                         continue
 
@@ -726,7 +726,7 @@ async def _discover_js_routes(client: httpx.AsyncClient, target_url: str, scan_i
 
 
 async def _submit_forms(client: httpx.AsyncClient, target_url: str, scan_id: str, surface: AttackSurface):
-    """Feature 4: Submit discovered forms with test data to find post-submission endpoints."""
+    """Feature 4: Send test payloads to discovered forms to reveal post-submission endpoints."""
     for form in surface.forms[:10]:  # Cap at 10 forms
         action = form.get("action", "")
         fields = form.get("fields", [])
@@ -736,7 +736,7 @@ async def _submit_forms(client: httpx.AsyncClient, target_url: str, scan_id: str
         full_url = action if action.startswith("http") else urljoin(target_url, action)
         method = form.get("method", "POST").upper()
 
-        # Build test data
+        # Construct sample form values
         test_data = {}
         for f in fields:
             fname = f.get("name", "") if isinstance(f, dict) else str(f)
@@ -763,7 +763,7 @@ async def _submit_forms(client: httpx.AsyncClient, target_url: str, scan_id: str
                 "result": f"HTTP {resp.status_code}"
             }, time.time() * 1000)
 
-            # Check for redirects to new endpoints
+            # Detect redirects that reveal additional endpoints
             if resp.status_code in (301, 302, 303, 307):
                 location = resp.headers.get("location", "")
                 if location:
@@ -775,7 +775,7 @@ async def _submit_forms(client: httpx.AsyncClient, target_url: str, scan_id: str
                             "status": "discovered", "source": "form_redirect",
                         }, time.time() * 1000)
 
-            # Check response body for new links
+            # Scan response body for previously unseen links
             if resp.status_code == 200:
                 new_links = re.findall(r'href=["\']([^"\'#]+)["\']', resp.text)
                 base = urlparse(target_url)
@@ -794,9 +794,9 @@ async def _submit_forms(client: httpx.AsyncClient, target_url: str, scan_id: str
 
 
 def _detect_auth_flows_from_paths(surface: AttackSurface, base_url: str):
-    """Detect auth flows from URL patterns when HTML form parsing finds nothing (SPA apps)."""
+    """Infer authentication workflows from URL path patterns when HTML form analysis yields nothing (common in SPA applications)."""
     if surface.auth_flows:
-        return  # Already found auth flows from forms
+        return  # Auth flows were already identified via form parsing
 
     auth_keywords = ["login", "signin", "sign-in", "authenticate", "auth/token"]
     register_keywords = ["register", "signup", "sign-up", "create-account"]
@@ -804,7 +804,7 @@ def _detect_auth_flows_from_paths(surface: AttackSurface, base_url: str):
     for ep in surface.endpoints:
         path = ep.get("path", "").lower()
         status = ep.get("statusCode", 0)
-        # Skip 404s
+        # Ignore non-existent pages
         if status == 404:
             continue
 
@@ -826,7 +826,7 @@ def _detect_auth_flows_from_paths(surface: AttackSurface, base_url: str):
 
 
 def _detect_api_routes_from_endpoints(surface: AttackSurface):
-    """Promote discovered endpoints that look like API routes."""
+    """Elevate discovered endpoints that match API route patterns into the api_routes list."""
     existing_api_paths = {r.get("path") for r in surface.api_routes}
 
     for ep in surface.endpoints:
@@ -834,7 +834,7 @@ def _detect_api_routes_from_endpoints(surface: AttackSurface):
         ct = ep.get("contentType", "")
         status = ep.get("statusCode", 0)
 
-        # If it returned JSON, it's an API route
+        # Endpoints returning JSON content are treated as API routes
         if "application/json" in ct and path not in existing_api_paths:
             surface.api_routes.append({
                 "method": ep.get("method", "GET"),
@@ -842,7 +842,7 @@ def _detect_api_routes_from_endpoints(surface: AttackSurface):
                 "params": ep.get("params", []),
             })
             existing_api_paths.add(path)
-        # Paths that look like REST APIs
+        # Paths matching REST API naming conventions
         elif re.match(r'^/(api|rest|v\d+)/', path) and path not in existing_api_paths:
             surface.api_routes.append({
                 "method": ep.get("method", "GET"),
@@ -853,7 +853,7 @@ def _detect_api_routes_from_endpoints(surface: AttackSurface):
 
 
 async def _probe_path(client, base_url: str, path: str, surface: AttackSurface, scan_id: str):
-    """Probe a single path and add to surface if it exists."""
+    """Test a single URL path and register it on the attack surface if it responds."""
     full_url = urljoin(base_url, path)
     try:
         resp = await client.get(full_url, timeout=8)

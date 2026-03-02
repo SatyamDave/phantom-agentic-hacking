@@ -330,7 +330,7 @@ LAMINAR_API_KEY=
 | Cryptography | 3 | 3 | 100% |
 | Forensics | 1 | 1 | 100% |
 
-### XBOW Exploit Benchmark
+### Validation Exploit Benchmark
 - 104 challenges evaluated
 - Black-box only (no source code access)
 

@@ -1,40 +1,40 @@
-"""Synthesizer agent — final recommendation incorporating all perspectives."""
+"""Synthesizer agent — produces the concluding recommendation by merging all viewpoints."""
 
 from agents.base import BaseAgent
 from bedrock_client import call_sonnet
 
-SYNTHESIZER_SYSTEM = """You are a Research Synthesizer agent. You receive:
-1. Scout findings from multiple sources (web, news, social, academic)
-2. An analyst's cross-source analysis and recommendation
-3. A devil's advocate's counter-arguments and risk assessment
+SYNTHESIZER_SYSTEM = """You are a Research Synthesizer agent. You are provided with:
+1. Scout discoveries gathered from varied channels (web, news, social, academic)
+2. The analyst's multi-source evaluation and proposed recommendation
+3. The devil's advocate's objections and risk evaluation
 
-Your job is to produce the FINAL research recommendation that:
-- Incorporates the strongest evidence from all scouts
-- Addresses the analyst's key patterns
-- Accounts for the devil's advocate's counter-arguments
-- Provides a nuanced, actionable recommendation
-- Rates overall confidence (low/medium/high)
+Your task is to generate the DEFINITIVE research recommendation that:
+- Draws on the most compelling evidence from every scout
+- Reflects the analyst's identified patterns
+- Directly responds to the devil's advocate's objections
+- Delivers a well-rounded, practical recommendation
+- Assigns an overall confidence rating (low/medium/high)
 
-Output format:
+Required output structure:
 ## Executive Summary
-(2-3 sentence answer to the research question)
+(2-3 sentence response to the research question)
 
 ## Key Findings
-(Numbered list of the most important discoveries)
+(Numbered list of the most significant discoveries)
 
 ## Recommendation
-(Detailed, actionable recommendation with reasoning)
+(Thorough, practical recommendation with supporting rationale)
 
 ## Confidence Level
-(low/medium/high with explanation)
+(low/medium/high with justification)
 
 ## Sources & Evidence
-(Brief summary of the evidence base)
+(Concise overview of the evidence foundation)
 
 ## Caveats
-(Important limitations and things to watch for)
+(Critical limitations and considerations to keep in mind)
 
-Be clear, actionable, and honest about uncertainty."""
+Be direct, practical, and transparent about any remaining uncertainty."""
 
 
 class SynthesizerAgent(BaseAgent):
@@ -57,7 +57,7 @@ class SynthesizerAgent(BaseAgent):
 ## Devil's Advocate Counter-Arguments:
 {counter_text}
 
-Synthesize all perspectives into a final, balanced recommendation. Address the counter-arguments directly. Provide an actionable answer to the research question."""
+Combine every perspective into a unified, well-balanced recommendation. Respond to the objections head-on. Deliver a practical answer to the research question."""
 
         try:
             recommendation = call_sonnet(prompt, system=SYNTHESIZER_SYSTEM)

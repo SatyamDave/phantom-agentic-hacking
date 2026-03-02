@@ -1,8 +1,8 @@
-"""Proof Agent — replays confirmed exploits via a subprocess Playwright worker.
+"""Visual Proof Generator — reproduces confirmed exploits through an isolated Playwright subprocess.
 
-Spawns proof_worker.py in a completely separate process. Uses subprocess.Popen
-in a thread to avoid macOS fork-safety crashes (SIGSEGV when forking from
-a multi-threaded asyncio process).
+Launches proof_worker.py as a standalone process. Runs subprocess.Popen
+in a thread pool to prevent macOS fork-safety crashes (SIGSEGV from forking
+within a multi-threaded asyncio runtime).
 """
 
 import asyncio
@@ -31,7 +31,7 @@ WORKER_SCRIPT = Path(__file__).parent / "proof_worker.py"
 
 
 def _run_worker_sync(input_json: str, timeout: int) -> tuple[int, str, str]:
-    """Run the proof worker in a blocking subprocess. Called from a thread."""
+    """Execute the proof worker as a blocking subprocess. Invoked from a thread pool."""
     env = os.environ.copy()
     # macOS fork safety workaround — prevents SIGSEGV when Playwright forks
     env["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
@@ -54,7 +54,7 @@ def _run_worker_sync(input_json: str, timeout: int) -> tuple[int, str, str]:
 
 
 class ProofAgent:
-    """Generates visual proof for confirmed vulnerabilities using Playwright subprocess."""
+    """Creates visual evidence artifacts for verified vulnerabilities via a Playwright subprocess."""
 
     def __init__(self, scan_id: str, target_url: str):
         self.scan_id = scan_id
@@ -63,7 +63,7 @@ class ProofAgent:
         self.proof_dir.mkdir(parents=True, exist_ok=True)
 
     async def generate_proofs(self, vulns: list[dict]) -> list[dict]:
-        """Run proof generation for top vulns. Returns vulns with proof artifacts attached."""
+        """Produce proof artifacts for the highest-severity vulnerabilities. Returns enriched vuln records."""
         if not PLAYWRIGHT_AVAILABLE:
             print("[proof-agent] Playwright not installed, skipping proof generation")
             return vulns

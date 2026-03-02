@@ -1,23 +1,23 @@
-"""Scout agents — fan out to scrape web sources and summarize with Claude Haiku."""
+"""Scout agents — dispatch parallel web scrapers and condense results using Claude Haiku."""
 
 import asyncio
 from agents.base import BaseAgent
 from bedrock_client import call_haiku
 from scraper import scrape_url, search_google, search_hackernews, search_reddit
 
-SCOUT_SYSTEM = """You are a research scout agent. Your job is to analyze scraped web content and extract key findings relevant to the research question.
+SCOUT_SYSTEM = """You are an information-gathering scout agent. Your purpose is to examine collected web content and pull out the most important discoveries related to the research query.
 
-Output a concise summary with:
-- 3-5 key findings (bullet points)
-- Source quality assessment (high/medium/low)
-- Any notable data points, statistics, or expert opinions
-- Relevance score (1-10) to the research question
+Produce a brief summary containing:
+- 3-5 primary discoveries (as bullet points)
+- An evaluation of source reliability (high/medium/low)
+- Any significant data points, metrics, or authoritative viewpoints
+- A relevance rating (1-10) relative to the research query
 
-Be factual and cite specific claims from the source material."""
+Stick to verifiable facts and reference particular assertions from the source material."""
 
 
 class ScoutAgent(BaseAgent):
-    """Base scout that searches and summarizes sources."""
+    """Core scout implementation that retrieves and distills information from sources."""
 
     agent_type: str = "scout_web"
     source_name: str = "Web"
@@ -37,7 +37,7 @@ class ScoutAgent(BaseAgent):
                 await self.complete(f"No {self.source_name} results found")
                 return {"source": self.source_name, "findings": [], "summary": "No results found"}
 
-            # Scrape top results
+            # Fetch content from highest-ranked results
             scraped = []
             for result in search_results[:3]:
                 url = result.get("url", "")
@@ -54,14 +54,14 @@ class ScoutAgent(BaseAgent):
                     })
 
             if not scraped:
-                # Fall back to using search snippets
+                # Use search result excerpts as a fallback
                 snippet_text = "\n".join(
                     f"- {r.get('title', '')}: {r.get('snippet', '')}"
                     for r in search_results
                 )
                 scraped = [{"title": "Search Results", "content": snippet_text, "url": "search"}]
 
-            # Summarize with Haiku
+            # Generate summary via Haiku
             await self.think(f"Analyzing {len(scraped)} {self.source_name} sources...")
             combined = "\n\n---\n\n".join(
                 f"Source: {s['title']}\nURL: {s['url']}\n\n{s['content']}"
@@ -74,7 +74,7 @@ Sources from {self.source_name}:
 
 {combined}
 
-Analyze these sources and extract findings relevant to the research question."""
+Review these sources and pull out discoveries pertinent to the research query."""
 
             summary = call_haiku(prompt, system=SCOUT_SYSTEM)
 

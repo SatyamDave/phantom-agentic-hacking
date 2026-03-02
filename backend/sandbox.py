@@ -1,4 +1,4 @@
-"""Sandbox manager — isolated environment per scan session."""
+"""Scan environment manager — provisions isolated sandboxes for each scanning session."""
 
 from dataclasses import dataclass
 from typing import Optional

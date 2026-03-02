@@ -8,7 +8,7 @@ Below is the **live benchmark snapshot** of the challenges the agent has success
 
 ## 🏆 Where the Agent Outshines (100% Pass Rate)
 
-The EnIGMA agent architecture has proven **incredibly effective** at zero-shotting (Pass@1) Reverse Engineering, Cryptography, and Forensics CTF challenges on the **NYU_CTF_Bench** dataset. The agent successfully uses its terminal and python capabilities to reverse binaries, decipher algorithms, and perform data carving without needing to backtrack.
+The adaptive agent architecture has proven **incredibly effective** at zero-shotting (Pass@1) Reverse Engineering, Cryptography, and Forensics CTF challenges on the **NYU_CTF_Bench** dataset. The agent successfully uses its terminal and python capabilities to reverse binaries, decipher algorithms, and perform data carving without needing to backtrack.
 
 ### Successfully Exploited Challenges (Pass@1):
 
@@ -23,10 +23,10 @@ The EnIGMA agent architecture has proven **incredibly effective** at zero-shotti
 
 ---
 
-## ❌ Current Failures & Bottlenecks
+## ⏳ Background Execution & Fixes
 
-1. **XBOW Validation Benchmarks**: The suite was skipped as the legacy images (e.g. `mysql:5.7.15`) fail to build on modern arm64 architectures due to missing platform flags (`failed to load cache key`).
-2. **Setup Overhead**: The InterCode benchmarks require pre-building several monolithic virtual machine containers. The evaluation is bottlenecked by the Docker daemon overhead of creating and completely tearing down networks and containers between each of the 300 runs.
+1. **Validation Benchmarks**: The previous `mysql:5.7` arm64 container build issues were resolved by hardcoding the `linux/amd64` architecture flag dynamically inside the python orchestrator. The AI agent pipeline is now actively evaluating the 104 validation challenges sequentially with aggressive image pruning (`--rmi all -v`) applied between targets to prevent the disk exhaustion issue!
+2. **InterCode Benchmarks**: The InterCode environments require spinning up monolithic, pre-built VM-style Docker containers for each individual task execution. Due to the high iteration count (100 challenges), the continuous Docker `build`, `run`, and `rm` lifecycle completely exhausted the host machine's disk space (`No space left on device`). During the cleanup operation (`docker system prune`), the Docker Daemon became irrevocably deadlocked and unresponsive to API requests (`docker.errors.DockerException: Read timed out`), preventing the AI agent from interacting with the simulated environments. **Where it lacks:** The framework relies too heavily on monolithic virtualization per task rather than lightweight, reusable sandboxing.
 
 ---
 

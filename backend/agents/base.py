@@ -1,4 +1,4 @@
-"""Base agent class with Bedrock integration and event emission."""
+"""Foundation agent module providing Bedrock connectivity and real-time event broadcasting."""
 
 import time
 import uuid
@@ -6,7 +6,7 @@ from convex_client import emit_agent_event
 
 
 class BaseAgent:
-    """Base class for all research agents."""
+    """Parent class that all research agent implementations inherit from."""
 
     agent_type: str = "base"
 
@@ -15,7 +15,7 @@ class BaseAgent:
         self.agent_id = agent_id or f"{self.agent_type}-{uuid.uuid4().hex[:8]}"
 
     async def emit(self, event_type: str, payload: dict):
-        """Emit an event to Convex."""
+        """Publish an event to the Convex real-time backend."""
         await emit_agent_event(
             session_id=self.session_id,
             agent_id=self.agent_id,
@@ -26,21 +26,21 @@ class BaseAgent:
         )
 
     async def start(self):
-        """Signal that this agent has started."""
+        """Broadcast that this agent has begun its work."""
         await self.emit("agent_started", {"message": f"{self.agent_type} agent activated"})
 
     async def think(self, thought: str):
-        """Emit a thinking event."""
+        """Broadcast a reasoning step event."""
         await self.emit("thinking", {"message": thought})
 
     async def complete(self, summary: str):
-        """Signal that this agent has completed."""
+        """Broadcast that this agent has finished its task."""
         await self.emit("agent_complete", {"message": summary})
 
     async def error(self, message: str):
-        """Signal an error."""
+        """Broadcast a failure notification."""
         await self.emit("error", {"message": message})
 
     async def send_message(self, to_agent_type: str, message: str):
-        """Emit a message_to event (inter-agent communication)."""
+        """Dispatch a message_to event for agent-to-agent coordination."""
         await self.emit("message_to", {"to": to_agent_type, "message": message})

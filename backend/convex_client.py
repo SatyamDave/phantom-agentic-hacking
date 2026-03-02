@@ -1,4 +1,4 @@
-"""Client for pushing events to Convex from the Python backend."""
+"""Real-time event publisher — sends scan and agent events to Convex from the backend."""
 
 import os
 import time
@@ -27,10 +27,10 @@ def _headers():
     return headers
 
 
-# === Pentesting functions (existing) ===
+# === Scan pipeline event functions ===
 
 async def emit_scan_event(scan_id: str, event_type: str, payload: dict, timestamp: float):
-    """Push a scan event to Convex."""
+    """Publish a scan event to the Convex real-time store."""
     if not CONVEX_URL:
         return
 
@@ -53,7 +53,7 @@ async def emit_scan_event(scan_id: str, event_type: str, payload: dict, timestam
 
 
 async def create_scan_record(scan_id: str, target_url: str):
-    """Create initial scan record in Convex."""
+    """Initialize a new scan record in Convex."""
     if not CONVEX_URL:
         return
 
@@ -79,7 +79,7 @@ async def create_scan_record(scan_id: str, target_url: str):
 
 
 async def update_scan_record(scan_id: str, **kwargs):
-    """Update scan record in Convex."""
+    """Modify an existing scan record in Convex."""
     if not CONVEX_URL:
         return
 
@@ -95,7 +95,7 @@ async def update_scan_record(scan_id: str, **kwargs):
         pass
 
 
-# === Research swarm functions (new) ===
+# === Agent coordination event functions ===
 
 async def emit_agent_event(
     session_id: str,
@@ -105,7 +105,7 @@ async def emit_agent_event(
     payload: dict,
     timestamp: float,
 ):
-    """Push an agent event to Convex."""
+    """Publish an agent lifecycle event to Convex."""
     if not CONVEX_URL:
         return
 
@@ -132,7 +132,7 @@ async def emit_agent_event(
 
 
 async def create_session_record(session_id: str, question: str):
-    """Create initial session record in Convex."""
+    """Initialize a new session record in Convex."""
     if not CONVEX_URL:
         return
 
@@ -159,7 +159,7 @@ async def create_session_record(session_id: str, question: str):
 
 
 async def update_session_record(session_id: str, **kwargs):
-    """Update session record in Convex."""
+    """Modify an existing session record in Convex."""
     if not CONVEX_URL:
         return
 
