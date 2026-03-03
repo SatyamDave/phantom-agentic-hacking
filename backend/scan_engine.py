@@ -1337,16 +1337,16 @@ async def run_scan(scan_id: str, target_url: str, email: str):
         except Exception as e:
             print(f"[delegated-tasks-error] {e}")
 
-        # Phase 3.2: Autonomous Scope Expansion — discover hidden paths and API versions
+        # Phase 3.2: Autonomous Scope Expansion — uncover hidden paths and API versions
         try:
             await _autonomous_scope_expansion(scan_id, state, attack_surface, target_url)
         except Exception as e:
             print(f"[scope-expansion-error] {e}")
 
-        # Phase 3.25: Finding Verification — second agent reproduces each vuln
+        # Phase 3.25: Finding Verification — secondary agent reproduces each vulnerability
         if state.confirmed_vulns:
             await emit_scan_event(scan_id, "agent_thought", {
-                "thought": f"Verifying {len(state.confirmed_vulns)} findings with variant payloads..."
+                "thought": f"Cross-checking {len(state.confirmed_vulns)} findings using alternative payloads..."
             }, time.time() * 1000)
             try:
                 await _verify_findings(scan_id, state, target_url)
