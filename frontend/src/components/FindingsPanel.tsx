@@ -1,6 +1,6 @@
 interface AgentEvent {
-  agentId: string
-  agentType: string
+  workerId: string
+  workerType: string
   eventType: string
   payload: any
   timestamp: number
@@ -44,11 +44,11 @@ export default function FindingsPanel({ events }: Props) {
         {findings.map((finding, i) => (
           <div
             key={i}
-            className={`rounded-lg border p-3 ${SOURCE_COLORS[finding.agentType] || 'border-parallel-border bg-parallel-bg'}`}
+            className={`rounded-lg border p-3 ${SOURCE_COLORS[finding.workerType] || 'border-parallel-border bg-parallel-bg'}`}
           >
             <div className="flex items-center gap-2 mb-2">
               <span className="text-xs font-semibold text-parallel-text font-sans">
-                {SOURCE_LABELS[finding.agentType] || finding.agentType}
+                {SOURCE_LABELS[finding.workerType] || finding.workerType}
               </span>
               <span className="text-xs text-parallel-muted font-sans">
                 {finding.payload?.sources_count || 0} sources

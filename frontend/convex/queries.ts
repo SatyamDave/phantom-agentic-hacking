@@ -3,65 +3,65 @@ import { v } from "convex/values"
 
 // === Pentesting queries (existing) ===
 
-export const getScanEvents = query({
-  args: { scanId: v.string() },
-  handler: async (ctx, { scanId }) => {
+export const getAssessmentSignals = query({
+  args: { assessmentId: v.string() },
+  handler: async (ctx, { assessmentId }) => {
     return ctx.db
-      .query("scanEvents")
-      .withIndex("by_scan", (q) => q.eq("scanId", scanId))
+      .query("assessmentSignals")
+      .withIndex("by_assessment", (q) => q.eq("assessmentId", assessmentId))
       .order("asc")
       .collect()
   },
 })
 
-export const getScan = query({
-  args: { scanId: v.string() },
-  handler: async (ctx, { scanId }) => {
+export const getAssessment = query({
+  args: { assessmentId: v.string() },
+  handler: async (ctx, { assessmentId }) => {
     return ctx.db
-      .query("scans")
-      .withIndex("by_scan_id", (q) => q.eq("scanId", scanId))
+      .query("assessments")
+      .withIndex("by_assessment_id", (q) => q.eq("assessmentId", assessmentId))
       .first()
   },
 })
 
 // === Research swarm queries (new) ===
 
-export const getSessionEvents = query({
-  args: { sessionId: v.string() },
-  handler: async (ctx, { sessionId }) => {
+export const getInquirySignals = query({
+  args: { inquiryId: v.string() },
+  handler: async (ctx, { inquiryId }) => {
     return ctx.db
-      .query("agentEvents")
-      .withIndex("by_session", (q) => q.eq("sessionId", sessionId))
+      .query("workerSignals")
+      .withIndex("by_inquiry", (q) => q.eq("inquiryId", inquiryId))
       .order("asc")
       .collect()
   },
 })
 
-export const getSession = query({
-  args: { sessionId: v.string() },
-  handler: async (ctx, { sessionId }) => {
+export const getInquiry = query({
+  args: { inquiryId: v.string() },
+  handler: async (ctx, { inquiryId }) => {
     return ctx.db
-      .query("sessions")
-      .withIndex("by_session_id", (q) => q.eq("sessionId", sessionId))
+      .query("inquiries")
+      .withIndex("by_inquiry_id", (q) => q.eq("inquiryId", inquiryId))
       .first()
   },
 })
 
-export const listSessions = query({
+export const listInquiries = query({
   args: {},
   handler: async (ctx) => {
     return ctx.db
-      .query("sessions")
+      .query("inquiries")
       .order("desc")
       .take(50)
   },
 })
 
-export const listScans = query({
+export const listAssessments = query({
   args: {},
   handler: async (ctx) => {
     return ctx.db
-      .query("scans")
+      .query("assessments")
       .order("desc")
       .take(100)
   },

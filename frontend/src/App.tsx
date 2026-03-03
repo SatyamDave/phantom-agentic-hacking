@@ -1,11 +1,11 @@
 import { useState, useEffect, useMemo, Component, type ReactNode } from 'react'
 import { useQuery } from 'convex/react'
 import { api } from '../convex/_generated/api'
-import MissionControl from './components/MissionControl'
-import SessionView from './components/SessionView'
-import BreachPage from './components/BreachPage'
-import PoCPage from './components/PoCPage'
-import FindingsPage from './components/FindingsPage'
+import OperationsCenter from './components/OperationsCenter'
+import InquiryView from './components/InquiryView'
+import IncidentView from './components/IncidentView'
+import DemonstrationView from './components/DemonstrationView'
+import DiscoveriesView from './components/DiscoveriesView'
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api'
 
@@ -57,8 +57,8 @@ function AppInner() {
   const [showNewScan, setShowNewScan] = useState(false)
 
   // Convex queries
-  const scans = useQuery(api.queries.listScans, {}) as any[] | undefined
-  const scanRecord = useQuery(api.queries.getScan, scanId ? { scanId } : 'skip') as { targetUrl?: string; status?: string } | null | undefined
+  const scans = useQuery(api.queries.listAssessments, {}) as any[] | undefined
+  const scanRecord = useQuery(api.queries.getAssessment, scanId ? { assessmentId: scanId } : 'skip') as { targetUrl?: string; status?: string } | null | undefined
 
   // Restore targetUrl from Convex
   useEffect(() => {
@@ -243,13 +243,13 @@ function AppInner() {
       {/* ════════════════════ MAIN AREA ════════════════════ */}
       <div className="flex-1 flex flex-col overflow-hidden">
         {scanId && subView === 'breach' ? (
-          <BreachPage scanId={scanId} targetUrl={targetUrl || 'Target'} onBack={() => setSubView('main')} />
+          <IncidentView scanId={scanId} targetUrl={targetUrl || 'Target'} onBack={() => setSubView('main')} />
         ) : scanId && subView === 'findings' ? (
-          <FindingsPage scanId={scanId} targetUrl={targetUrl || 'Target'} onBack={() => setSubView('main')} />
+          <DiscoveriesView scanId={scanId} targetUrl={targetUrl || 'Target'} onBack={() => setSubView('main')} />
         ) : scanId && subView === 'poc' ? (
-          <PoCPage scanId={scanId} targetUrl={targetUrl || 'Target'} onBack={() => setSubView('main')} />
+          <DemonstrationView scanId={scanId} targetUrl={targetUrl || 'Target'} onBack={() => setSubView('main')} />
         ) : scanId ? (
-          <MissionControl
+          <OperationsCenter
             scanId={scanId}
             targetUrl={targetUrl || 'Target'}
             isReplay={false}

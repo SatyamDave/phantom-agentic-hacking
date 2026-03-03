@@ -1,8 +1,8 @@
 import { useEffect, useRef } from 'react'
 
 interface AgentEvent {
-  agentId: string
-  agentType: string
+  workerId: string
+  workerType: string
   eventType: string
   payload: any
   timestamp: number
@@ -88,8 +88,8 @@ export default function EventFeed({ events }: Props) {
               {formatTime(event.timestamp)}
             </span>
             <span className="shrink-0">{EVENT_ICONS[event.eventType] || '\u25CF'}</span>
-            <span className={`font-semibold shrink-0 ${AGENT_COLORS[event.agentType] || 'text-parallel-muted'}`}>
-              {AGENT_LABELS[event.agentType] || event.agentType}
+            <span className={`font-semibold shrink-0 ${AGENT_COLORS[event.workerType] || 'text-parallel-muted'}`}>
+              {AGENT_LABELS[event.workerType] || event.workerType}
             </span>
             <span className="text-parallel-text break-words font-sans">
               {getMessage(event)}

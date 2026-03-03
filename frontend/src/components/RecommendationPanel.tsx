@@ -1,6 +1,6 @@
 interface AgentEvent {
-  agentId: string
-  agentType: string
+  workerId: string
+  workerType: string
   eventType: string
   payload: any
   timestamp: number
@@ -12,15 +12,15 @@ interface Props {
 
 export default function RecommendationPanel({ events }: Props) {
   const recommendation = events.find(
-    (e) => e.agentType === 'synthesizer' && e.eventType === 'recommendation'
+    (e) => e.workerType === 'synthesizer' && e.eventType === 'recommendation'
   )
 
   const analysis = events.find(
-    (e) => e.agentType === 'analyst' && e.eventType === 'analysis'
+    (e) => e.workerType === 'analyst' && e.eventType === 'analysis'
   )
 
   const counterpoint = events.find(
-    (e) => e.agentType === 'devils_advocate' && e.eventType === 'analysis'
+    (e) => e.workerType === 'devils_advocate' && e.eventType === 'analysis'
   )
 
   if (!recommendation && !analysis) return null

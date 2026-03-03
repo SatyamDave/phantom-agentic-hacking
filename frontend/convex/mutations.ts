@@ -3,9 +3,9 @@ import { v } from "convex/values"
 
 // === Pentesting mutations (existing) ===
 
-export const emitScanEvent = mutation({
+export const emitAssessmentSignal = mutation({
   args: {
-    scanId: v.string(),
+    assessmentId: v.string(),
     type: v.union(
       v.literal("endpoint_discovered"),
       v.literal("exploit_attempt"),
@@ -27,27 +27,26 @@ export const emitScanEvent = mutation({
       v.literal("proof_network"),
       v.literal("strategy_planned"),
       v.literal("strategy_reasoning"),
-      v.literal("chain_started"),
-      v.literal("chain_step"),
-      v.literal("chain_complete"),
+      v.literal("sequence_started"),
+      v.literal("sequence_step"),
+      v.literal("sequence_complete"),
       v.literal("waf_detected"),
       v.literal("waf_bypass_attempt"),
       v.literal("browser_action"),
-      v.literal("verification_started"),
-      v.literal("verification_result"),
+      v.literal("validation_started"),
+      v.literal("validation_result"),
       v.literal("intel_shared"),
       v.literal("intel_consumed"),
-      v.literal("react_thought"),
-      v.literal("react_action"),
-      v.literal("react_observation"),
-      v.literal("react_escalation"),
-      v.literal("deepen_started"),
-      v.literal("deepen_target"),
-      v.literal("deepen_result"),
-      v.literal("adversarial_challenge"),
-      v.literal("adversarial_verdict"),
-      v.literal("browser_attack"),
-      v.literal("scope_expansion"),
+      v.literal("probe_thought"),
+      v.literal("probe_action"),
+      v.literal("probe_observation"),
+      v.literal("probe_escalation"),
+      v.literal("explore_started"),
+      v.literal("explore_target"),
+      v.literal("explore_result"),
+      v.literal("skeptic_challenge"),
+      v.literal("skeptic_verdict"),
+      v.literal("surface_discovery"),
       v.literal("task_delegated"),
       v.literal("technique_recalled"),
       v.literal("technique_learned")
@@ -56,40 +55,40 @@ export const emitScanEvent = mutation({
     timestamp: v.number(),
   },
   handler: async (ctx, args) => {
-    await ctx.db.insert("scanEvents", args)
+    await ctx.db.insert("assessmentSignals", args)
   },
 })
 
-export const createScan = mutation({
+export const createAssessment = mutation({
   args: {
-    scanId: v.string(),
+    assessmentId: v.string(),
     targetUrl: v.string(),
     status: v.string(),
     riskScore: v.number(),
-    vulnCount: v.number(),
+    issueCount: v.number(),
   },
   handler: async (ctx, args) => {
-    await ctx.db.insert("scans", args)
+    await ctx.db.insert("assessments", args)
   },
 })
 
-export const updateScan = mutation({
+export const updateAssessment = mutation({
   args: {
-    scanId: v.string(),
+    assessmentId: v.string(),
     status: v.optional(v.string()),
     riskScore: v.optional(v.number()),
-    vulnCount: v.optional(v.number()),
+    issueCount: v.optional(v.number()),
   },
-  handler: async (ctx, { scanId, ...updates }) => {
+  handler: async (ctx, { assessmentId, ...updates }) => {
     const scan = await ctx.db
-      .query("scans")
-      .withIndex("by_scan_id", (q) => q.eq("scanId", scanId))
+      .query("assessments")
+      .withIndex("by_assessment_id", (q) => q.eq("assessmentId", assessmentId))
       .first()
     if (scan) {
       const patch: Record<string, unknown> = {}
       if (updates.status !== undefined) patch.status = updates.status
       if (updates.riskScore !== undefined) patch.riskScore = updates.riskScore
-      if (updates.vulnCount !== undefined) patch.vulnCount = updates.vulnCount
+      if (updates.issueCount !== undefined) patch.issueCount = updates.issueCount
       await ctx.db.patch(scan._id, patch)
     }
   },
@@ -97,27 +96,27 @@ export const updateScan = mutation({
 
 // === Research swarm mutations (new) ===
 
-export const createSession = mutation({
+export const createInquiry = mutation({
   args: {
-    sessionId: v.string(),
+    inquiryId: v.string(),
     question: v.string(),
     status: v.string(),
     createdAt: v.number(),
   },
   handler: async (ctx, args) => {
-    await ctx.db.insert("sessions", args)
+    await ctx.db.insert("inquiries", args)
   },
 })
 
-export const updateSession = mutation({
+export const updateInquiry = mutation({
   args: {
-    sessionId: v.string(),
+    inquiryId: v.string(),
     status: v.optional(v.string()),
   },
-  handler: async (ctx, { sessionId, ...updates }) => {
+  handler: async (ctx, { inquiryId, ...updates }) => {
     const session = await ctx.db
-      .query("sessions")
-      .withIndex("by_session_id", (q) => q.eq("sessionId", sessionId))
+      .query("inquiries")
+      .withIndex("by_inquiry_id", (q) => q.eq("inquiryId", inquiryId))
       .first()
     if (session) {
       const patch: Record<string, unknown> = {}
@@ -127,16 +126,16 @@ export const updateSession = mutation({
   },
 })
 
-export const emitAgentEvent = mutation({
+export const emitWorkerSignal = mutation({
   args: {
-    sessionId: v.string(),
-    agentId: v.string(),
-    agentType: v.string(),
+    inquiryId: v.string(),
+    workerId: v.string(),
+    workerType: v.string(),
     eventType: v.string(),
     payload: v.any(),
     timestamp: v.number(),
   },
   handler: async (ctx, args) => {
-    await ctx.db.insert("agentEvents", args)
+    await ctx.db.insert("workerSignals", args)
   },
 })

@@ -3,8 +3,8 @@ import { v } from "convex/values"
 
 export default defineSchema({
   // === Pentesting tables (existing) ===
-  scanEvents: defineTable({
-    scanId: v.string(),
+  assessmentSignals: defineTable({
+    assessmentId: v.string(),
     type: v.union(
       v.literal("endpoint_discovered"),
       v.literal("exploit_attempt"),
@@ -26,57 +26,56 @@ export default defineSchema({
       v.literal("proof_network"),
       v.literal("strategy_planned"),
       v.literal("strategy_reasoning"),
-      v.literal("chain_started"),
-      v.literal("chain_step"),
-      v.literal("chain_complete"),
+      v.literal("sequence_started"),
+      v.literal("sequence_step"),
+      v.literal("sequence_complete"),
       v.literal("waf_detected"),
       v.literal("waf_bypass_attempt"),
       v.literal("browser_action"),
-      v.literal("verification_started"),
-      v.literal("verification_result"),
+      v.literal("validation_started"),
+      v.literal("validation_result"),
       v.literal("intel_shared"),
       v.literal("intel_consumed"),
-      v.literal("react_thought"),
-      v.literal("react_action"),
-      v.literal("react_observation"),
-      v.literal("react_escalation"),
-      v.literal("deepen_started"),
-      v.literal("deepen_target"),
-      v.literal("deepen_result"),
-      v.literal("adversarial_challenge"),
-      v.literal("adversarial_verdict"),
-      v.literal("browser_attack"),
-      v.literal("scope_expansion"),
+      v.literal("probe_thought"),
+      v.literal("probe_action"),
+      v.literal("probe_observation"),
+      v.literal("probe_escalation"),
+      v.literal("explore_started"),
+      v.literal("explore_target"),
+      v.literal("explore_result"),
+      v.literal("skeptic_challenge"),
+      v.literal("skeptic_verdict"),
+      v.literal("surface_discovery"),
       v.literal("task_delegated"),
       v.literal("technique_recalled"),
       v.literal("technique_learned")
     ),
     payload: v.any(),
     timestamp: v.number(),
-  }).index("by_scan", ["scanId"]),
+  }).index("by_assessment", ["assessmentId"]),
 
-  scans: defineTable({
-    scanId: v.string(),
+  assessments: defineTable({
+    assessmentId: v.string(),
     targetUrl: v.string(),
     status: v.string(),
     riskScore: v.number(),
-    vulnCount: v.number(),
-  }).index("by_scan_id", ["scanId"]),
+    issueCount: v.number(),
+  }).index("by_assessment_id", ["assessmentId"]),
 
   // === Research swarm tables (new) ===
-  sessions: defineTable({
-    sessionId: v.string(),
+  inquiries: defineTable({
+    inquiryId: v.string(),
     question: v.string(),
     status: v.string(), // "running" | "complete" | "failed"
     createdAt: v.number(),
-  }).index("by_session_id", ["sessionId"]),
+  }).index("by_inquiry_id", ["inquiryId"]),
 
-  agentEvents: defineTable({
-    sessionId: v.string(),
-    agentId: v.string(),
-    agentType: v.string(),
+  workerSignals: defineTable({
+    inquiryId: v.string(),
+    workerId: v.string(),
+    workerType: v.string(),
     eventType: v.string(),
     payload: v.any(),
     timestamp: v.number(),
-  }).index("by_session", ["sessionId"]),
+  }).index("by_inquiry", ["inquiryId"]),
 })
