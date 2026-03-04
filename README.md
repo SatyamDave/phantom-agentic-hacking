@@ -12,6 +12,8 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
+### **Winner — Best Dev Tool** at the YC Hackathon 2026
+
 ---
 
 *Built in 36 hours at the **YC Hackathon** (Feb 28 - Mar 1, 2026) at Y Combinator HQ, San Francisco*
