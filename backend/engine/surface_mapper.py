@@ -652,6 +652,32 @@ async def _discover_js_routes(client: httpx.AsyncClient, target_url: str, assess
                 full_url = urljoin(target_url, src)
                 if urlparse(full_url).hostname == base.hostname:
                     js_urls.add(full_url)
+
+        # Discover webpack/Vite chunk bundles
+        chunk_patterns = [
+            r'["\']((?:/static/js|/assets|/_next/static/chunks)/[^"\']+\.js[^"\']*)["\']',
+            r'["\']((?:chunk|vendor|main|app)[.-][a-f0-9]+\.js)["\']',
+        ]
+        for pattern in chunk_patterns:
+            for match in re.findall(pattern, body):
+                chunk_url = urljoin(target_url, match)
+                if urlparse(chunk_url).hostname == base.hostname:
+                    js_urls.add(chunk_url)
+
+        # Check for Next.js build manifest and CRA asset manifest
+        for manifest_path in ["/_next/static/buildManifest.js", "/asset-manifest.json"]:
+            try:
+                manifest_url = urljoin(target_url, manifest_path)
+                manifest_resp = await client.get(manifest_url, timeout=8)
+                if manifest_resp.status_code == 200:
+                    manifest_text = manifest_resp.text
+                    manifest_js_files = re.findall(r'["\']((?:/|_next)[^"\']+\.js)["\']', manifest_text)
+                    for jsf in manifest_js_files[:20]:
+                        js_full = urljoin(target_url, jsf)
+                        if urlparse(js_full).hostname == base.hostname:
+                            js_urls.add(js_full)
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -670,14 +696,22 @@ async def _discover_js_routes(client: httpx.AsyncClient, target_url: str, assess
         r'router\.(get|post|put|delete|patch)\(["\']([^"\']+)["\']',
         r'fetch\(["\']([^"\']+)["\']',
         r'axios\.(get|post|put|delete)\(["\']([^"\']+)["\']',
+        # SPA route patterns — React Router v6, Vue Router, Next.js
+        r'createBrowserRouter\s*\(\s*\[.*?path:\s*["\']([^"\']+)["\']',
+        r'\$route\.push\s*\(\s*["\']([^"\']+)["\']',
+        r'router\.push\s*\(\s*["\']([^"\']+)["\']',
+        r'Link\s+(?:to|href)=["\']([^"\']+)["\']',
+        r'navigate\(["\']([^"\']+)["\']',
+        # API base URL extraction from config patterns
+        r'(?:API_URL|BASE_URL|baseURL|apiUrl|api_base)\s*[:=]\s*["\']([^"\']+)["\']',
     ]
 
     discovered = 0
-    for js_url in list(js_urls)[:5]:
+    for js_url in list(js_urls)[:15]:  # Increased from 5 to 15
         try:
             js_resp = await client.get(js_url, timeout=10)
-            if len(js_resp.text) > 50000:
-                js_text = js_resp.text[:50000]
+            if len(js_resp.text) > 200000:  # Increased from 50KB to 200KB
+                js_text = js_resp.text[:200000]
             else:
                 js_text = js_resp.text
 
@@ -685,7 +719,16 @@ async def _discover_js_routes(client: httpx.AsyncClient, target_url: str, assess
                 matches = re.findall(pattern, js_text)
                 for match in matches:
                     route = match[-1] if isinstance(match, tuple) else match
-                    if not route or not route.startswith('/'):
+                    if not route:
+                        continue
+                    # Handle full URLs — extract path if same host
+                    if route.startswith("http"):
+                        route_parsed = urlparse(route)
+                        if route_parsed.hostname == base.hostname:
+                            route = route_parsed.path or "/"
+                        else:
+                            continue
+                    if not route.startswith('/'):
                         continue
                     if any(route.endswith(ext) for ext in ('.js', '.css', '.png', '.jpg', '.svg', '.ico')):
                         continue

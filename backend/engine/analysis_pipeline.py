@@ -18,6 +18,17 @@ from engine.assessment_state import AssessmentContext, _emit_worker_message
 from engine.surface_mapper import ExposureMap
 
 
+def _build_request_meta(content_type: str, param_name: str = "", full_body: dict | None = None,
+                        headers: dict | None = None) -> dict:
+    """Build a request_meta dict for vuln records so verification can replay the original request shape."""
+    return {
+        "content_type": content_type,  # "json", "form", or "params"
+        "param_name": param_name,
+        "full_body": full_body or {},
+        "headers": headers or {},
+    }
+
+
 async def _run_test_module(name: str, fn, attack_surface, state, scan_id, target_url, email):
     """Orchestrate a single test module — handles lifecycle logging, progress tracking, and error handling."""
     agent_name = f"{name} Analyzer"
@@ -157,6 +168,59 @@ async def _emit_http_request(scan_id: str, method: str, endpoint: str, status: i
     }, time.time() * 1000)
 
 
+def _prioritize_results(results: list) -> list:
+    """Score and sort test results so the most anomalous ones survive truncation."""
+    _error_keywords = ["error", "exception", "stack trace", "traceback", "syntax", "unexpected",
+                       "denied", "forbidden", "internal server"]
+    _sensitive_fields = ["email", "username", "phone", "password", "token", "ssn", "secret", "credit"]
+
+    def _score(r: dict) -> int:
+        s = 0
+        status = r.get("status", 0)
+        body = str(r.get("body_snippet", "")).lower()
+        payload = str(r.get("payload", "")).lower()
+
+        # 5xx server errors are high-value signals
+        if 500 <= status < 600:
+            s += 100
+        # Auth token present in response
+        if any(tok in body for tok in ["\"token\"", "\"access_token\"", "\"jwt\"", "bearer"]):
+            s += 90
+        # Payload reflected in body (XSS, SSTI)
+        if r.get("payload_reflected") or (payload and payload[:30] in body):
+            s += 80
+        # Sensitive data fields in response
+        if any(field in body for field in _sensitive_fields):
+            s += 60
+        # Unexpected 200 on injection payload
+        if status == 200 and any(x in payload for x in ["or 1=1", "union select", "' --", "<script"]):
+            s += 50
+        # WAF signature (403) — worth keeping for bypass analysis
+        if status == 403:
+            s += 30
+        # Error keywords in body
+        for kw in _error_keywords:
+            if kw in body:
+                s += 20
+                break
+        # Timing anomalies
+        diff_info = r.get("differential", {})
+        if diff_info and diff_info.get("time_diff", 0) > 2.0:
+            s += 70
+        # Encoding differential
+        if r.get("encoding_differential"):
+            s += 60
+        return s
+
+    for r in results:
+        r["_priority_score"] = _score(r)
+    results.sort(key=lambda r: r["_priority_score"], reverse=True)
+    # Strip internal score before sending to LLM
+    for r in results:
+        r.pop("_priority_score", None)
+    return results
+
+
 async def _llm_evaluate_results(scan_id: str, category: str, test_results: list, state: AssessmentContext, email: str):
     """Feed collected HTTP test data through the LLM to intelligently detect vulnerabilities from response patterns."""
     if not test_results:
@@ -170,6 +234,8 @@ async def _llm_evaluate_results(scan_id: str, category: str, test_results: list,
             "results": test_results[:20],
         })
 
+    # Prioritize results by anomaly score so the most interesting ones survive truncation
+    test_results = _prioritize_results(test_results)
     results_str = json.dumps(test_results[:30], indent=2, default=str)[:12000]
 
     system = """You are a vulnerability detection engine for black-box security assessments.
@@ -295,6 +361,34 @@ async def _test_query_manipulation(attack_surface: ExposureMap, state: Assessmen
         ("admin)(&)", "LDAP Injection"),
     ]
 
+    # SSTI detection helper: check if "49" appears only when template syntax is used
+    async def _check_ssti(client, url, payload, form_data, fields, method="POST"):
+        """Compare SSTI payload response against inert baseline to filter static '49' occurrences."""
+        if "7*7" not in payload:
+            return False
+        # Build baseline with inert expression that doesn't evaluate
+        baseline_data = {}
+        for f in fields:
+            fname = f.get("name", "") if isinstance(f, dict) else str(f)
+            baseline_data[fname] = "${7+0}" if "${" in payload else "{{7+0}}" if "{{" in payload else "7+0"
+        try:
+            if method == "POST":
+                baseline_resp = await client.post(url, data=baseline_data, timeout=10)
+            else:
+                baseline_resp = await client.get(url, params=baseline_data, timeout=10)
+            baseline_body = baseline_resp.text.lower()
+            # If "49" appears in the baseline (inert) response, it's static content
+            if "49" in baseline_body:
+                return False
+            # Now check the real payload response
+            if method == "POST":
+                real_resp = await client.post(url, data=form_data, timeout=10)
+            else:
+                real_resp = await client.get(url, params=form_data, timeout=10)
+            return "49" in real_resp.text.lower()
+        except Exception:
+            return False
+
     sql_indicators = [
         "sql syntax", "mysql", "sqlite", "postgresql", "mariadb",
         "ora-", "unclosed quotation", "unexpected end", "syntax error",
@@ -302,8 +396,7 @@ async def _test_query_manipulation(attack_surface: ExposureMap, state: Assessmen
         "typeorm", "sqlstate", "pg_", "relation \"",
         # NoSQL telltale signs
         "mongoerror", "bson", "mongo", "cast to objectid",
-        # Template injection indicators
-        "49",  # 7*7 evaluated
+        # Template injection indicators (49 removed — matched too many static pages)
         "jinja2", "mako", "freemarker", "velocity", "thymeleaf",
         # LDAP telltale signs
         "ldap", "invalid dn", "distinguished name",
@@ -378,8 +471,24 @@ async def _test_query_manipulation(attack_surface: ExposureMap, state: Assessmen
                             "payload": payload,
                             "proof": f"HTTP {resp.status_code} — database error string detected in response body",
                             "cwe": "CWE-89",
+                            "request_meta": _build_request_meta("form", list(form_data.keys())[0] if form_data else "", form_data),
                         }, email)
                         break
+
+                    # SSTI detection: check if template expression evaluates (49 appears only with payload)
+                    if "7*7" in payload:
+                        ssti_confirmed = await _check_ssti(client, full_url, payload, form_data, fields)
+                        if ssti_confirmed:
+                            await state.add_issue({
+                                "vulnType": "Server-Side Template Injection",
+                                "severity": "critical",
+                                "endpoint": action,
+                                "method": "POST",
+                                "payload": payload,
+                                "proof": f"Template expression {payload} evaluated to 49 (absent in baseline)",
+                                "cwe": "CWE-1336",
+                            }, email)
+                            break
 
                     # Repeat with JSON content type
                     try:
@@ -401,6 +510,7 @@ async def _test_query_manipulation(attack_surface: ExposureMap, state: Assessmen
                                 "payload": payload,
                                 "proof": f"HTTP {resp2.status_code} — database error string found in JSON response",
                                 "cwe": "CWE-89",
+                                "request_meta": _build_request_meta("json", list(form_data.keys())[0] if form_data else "", form_data),
                             }, email)
                             break
                     except Exception:
@@ -672,6 +782,7 @@ async def _test_script_injection(attack_surface: ExposureMap, state: AssessmentC
                             "payload": payload,
                             "proof": f"Payload rendered without escaping in HTML response (HTTP {resp.status_code})",
                             "cwe": "CWE-79",
+                            "request_meta": _build_request_meta("params", "q", {"q": payload}),
                         }, email)
                         break
                 except Exception:
@@ -872,6 +983,7 @@ async def _test_auth_bypass(attack_surface: ExposureMap, state: AssessmentContex
                                 "payload": json.dumps(creds),
                                 "proof": f"Login succeeded with {creds.get('email')}:{creds.get('password')} (HTTP {resp.status_code})",
                                 "cwe": "CWE-521",
+                                "request_meta": _build_request_meta("json", "email", creds),
                             }, email)
                             # Share discovered credentials with other modules
                             await state.post_finding("Auth", "credentials", {
@@ -1083,8 +1195,42 @@ async def _test_direct_object_access(attack_surface: ExposureMap, state: Assessm
     """Probe for insecure direct object references by manipulating sequential resource identifiers."""
     test_results = []
 
+    # Consume credentials from auth module's intel board to test authenticated IDOR
+    auth_headers = {}
+    auth_token = None
+    cred_intel = state.get_intel("credentials")
+    if cred_intel:
+        await broadcast_event(scan_id, "intel_consumed", {
+            "consumer": "IDOR", "intel_type": "credentials", "count": len(cred_intel)
+        }, time.time() * 1000)
+        # Try to obtain a bearer token using discovered credentials
+        for cred_entry in cred_intel:
+            cred_data = cred_entry.get("data", {})
+            login_endpoint = cred_data.get("endpoint", "")
+            cred_email = cred_data.get("email", "")
+            cred_password = cred_data.get("password", "")
+            if login_endpoint and cred_email and cred_password:
+                try:
+                    login_url = login_endpoint if login_endpoint.startswith("http") else f"{target_url.rstrip('/')}{login_endpoint}"
+                    async with httpx.AsyncClient(follow_redirects=True, timeout=10) as login_client:
+                        login_resp = await login_client.post(login_url, json={"email": cred_email, "password": cred_password}, timeout=10)
+                        if login_resp.status_code == 200:
+                            try:
+                                login_data = login_resp.json()
+                                auth_token = login_data.get("token") or login_data.get("access_token") or login_data.get("authentication", {}).get("token")
+                                if auth_token:
+                                    auth_headers = {"Authorization": f"Bearer {auth_token}"}
+                                    await broadcast_event(scan_id, "agent_thought", {
+                                        "thought": f"IDOR: obtained auth token via {cred_email} for authenticated testing"
+                                    }, time.time() * 1000)
+                                    break
+                            except Exception:
+                                pass
+                except Exception:
+                    continue
+
     async with httpx.AsyncClient(follow_redirects=True, timeout=12,
-                                  headers={"User-Agent": "Mozilla/5.0 Phantom/1.0"}) as client:
+                                  headers={"User-Agent": "Mozilla/5.0 Phantom/1.0", **auth_headers}) as client:
 
         for ep in attack_surface.endpoints:
             path = ep.get("path", "/")
@@ -1122,14 +1268,33 @@ async def _test_direct_object_access(attack_surface: ExposureMap, state: Assessm
                                                      "password", "token", "secret", "ssn", "credit"]
                                 found = [k for k in data.keys() if any(s in k.lower() for s in sensitive_fields)]
                                 if found:
+                                    # Compare: does unauthenticated request also return same data?
+                                    idor_proof = f"Sensitive fields ({', '.join(found)}) accessible with arbitrary ID (HTTP 200)"
+                                    if auth_headers:
+                                        try:
+                                            async with httpx.AsyncClient(follow_redirects=True, timeout=10,
+                                                                         headers={"User-Agent": "Mozilla/5.0 Phantom/1.0"}) as unauth_client:
+                                                unauth_resp = await unauth_client.get(full_url, timeout=10)
+                                                if unauth_resp.status_code == 200:
+                                                    try:
+                                                        unauth_data = unauth_resp.json()
+                                                        if isinstance(unauth_data, dict):
+                                                            unauth_found = [k for k in unauth_data.keys() if any(s in k.lower() for s in sensitive_fields)]
+                                                            if unauth_found:
+                                                                idor_proof += " — also accessible WITHOUT authentication (true IDOR)"
+                                                    except Exception:
+                                                        pass
+                                        except Exception:
+                                            pass
                                     await state.add_issue({
                                         "vulnType": "IDOR",
                                         "severity": "high",
                                         "endpoint": re.sub(r'/\d+', '/{id}', path),
                                         "method": "GET",
                                         "payload": f"Sequential ID access: {test_path}",
-                                        "proof": f"Sensitive fields ({', '.join(found)}) accessible with arbitrary ID (HTTP 200)",
+                                        "proof": idor_proof,
                                         "cwe": "CWE-639",
+                                        "request_meta": _build_request_meta("params"),
                                     }, email)
                                     # Share leaked data fields with other modules
                                     await state.post_finding("IDOR", "leaked_data", {"fields": found, "endpoint": test_path}, scan_id)
@@ -1605,6 +1770,9 @@ async def _test_security_headers_deep(attack_surface: ExposureMap, state: Assess
 
     # 1. Check root-level headers
     for header, (vuln_type, severity, cwe) in required_headers.items():
+        # HSTS is irrelevant for plain HTTP targets
+        if header == "strict-transport-security" and target_url.startswith("http://"):
+            continue
         if header not in attack_surface.headers:
             await state.add_issue({
                 "vulnType": vuln_type,

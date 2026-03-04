@@ -14,7 +14,7 @@ from datetime import datetime
 from urllib.parse import urlparse, quote
 
 from engine.realtime_publisher import broadcast_event
-from engine.llm_gateway import invoke_fast_model, invoke_deep_model, DialogueCycle
+from engine.llm_gateway import invoke_fast_model, invoke_deep_model, DialogueCycle, PROBE_TOOLS
 from engine.helpers import _extract_json, _extract_json_array, IMPACT_MULTIPLIERS
 from engine.context_store import knowledge_store
 
@@ -229,8 +229,8 @@ and pick your next action.
 
 Supported actions (respond with ONLY valid JSON):
 - {{"action": "HTTP", "method": "GET|POST|PUT|DELETE", "path": "/endpoint", "params": {{}}, "headers": {{}}, "body": {{}}, "reasoning": "why"}}
-- {{"action": "ESCALATE", "technique": "name", "payload": "...", "target": "/endpoint", "method": "POST", "reasoning": "why escalate"}}
-- {{"action": "FUZZ", "path": "/endpoint", "param": "paramname", "wordlist": "sqli|xss|traversal|cmdi", "reasoning": "why fuzz"}}
+- {{"action": "ESCALATE", "technique": "name", "payload": "...", "target": "/endpoint", "method": "GET|POST", "content_type": "json|form|params", "param_name": "fieldname", "reasoning": "why escalate"}}
+- {{"action": "FUZZ", "path": "/endpoint", "param": "paramname", "method": "GET|POST", "wordlist": "sqli|xss|traversal|cmdi", "reasoning": "why fuzz"}}
 - {{"action": "STOP", "reasoning": "why stop", "findings_summary": "what was found"}}
 
 Operating guidelines:
@@ -285,24 +285,44 @@ Tech Stack: {tech_stack}
 
 Begin your {analyzer_name} assessment. What is your first action?"""
 
-    session = DialogueCycle(system=PROBE_SYSTEM, model="fast", max_turns=8)
-
+    # Try tool-equipped mode first; fall back to JSON text mode
+    use_tools = True
     try:
+        session = DialogueCycle(system=PROBE_SYSTEM, model="fast", max_turns=8, tools=PROBE_TOOLS)
         response = await asyncio.to_thread(session.send, initial_prompt)
     except Exception as e:
-        print(f"[probe-{analyzer_name}] Opening round failed: {e}")
-        return
+        print(f"[probe-{analyzer_name}] Tool-equipped opening failed: {e}, falling back to text mode")
+        use_tools = False
+        session = DialogueCycle(system=PROBE_SYSTEM, model="fast", max_turns=8)
+        try:
+            response = await asyncio.to_thread(session.send, initial_prompt)
+        except Exception as e2:
+            print(f"[probe-{analyzer_name}] Opening round failed: {e2}")
+            return
 
     async with httpx.AsyncClient(follow_redirects=True, timeout=12,
                                   headers={"User-Agent": "Mozilla/5.0 Phantom/1.0"}) as client:
         for turn in range(8):
             try:
-                # Parse the model's selected action
-                action_data = _extract_json(response)
-                if not action_data:
-                    break
-                action_type = action_data.get("action", "STOP")
-                reasoning = action_data.get("reasoning", "")
+                # Dispatch based on whether we're in tool mode or text mode
+                if use_tools and isinstance(response, tuple):
+                    tool_name, tool_input, tool_use_id = response
+                    action_type = {
+                        "http_request": "HTTP",
+                        "escalate": "ESCALATE",
+                        "fuzz": "FUZZ",
+                        "stop_probing": "STOP",
+                    }.get(tool_name, "STOP")
+                    action_data = tool_input
+                    reasoning = tool_input.get("reasoning", "")
+                else:
+                    # Text mode: parse JSON as before
+                    action_data = _extract_json(response) if isinstance(response, str) else None
+                    if not action_data:
+                        break
+                    action_type = action_data.get("action", "STOP")
+                    reasoning = action_data.get("reasoning", "")
+                    tool_use_id = None
 
                 await broadcast_event(assessment_id, "probe_thought", {
                     "analyzer": analyzer_name, "turn": turn + 1,
@@ -368,13 +388,18 @@ Begin your {analyzer_name} assessment. What is your first action?"""
                         "observation": observation[:300],
                     }, time.time() * 1000)
 
-                    response = await asyncio.to_thread(session.inject_observation, observation)
+                    if use_tools and tool_use_id:
+                        response = await asyncio.to_thread(session.feed_tool_result, tool_use_id, observation)
+                    else:
+                        response = await asyncio.to_thread(session.inject_observation, observation)
 
                 elif action_type == "ESCALATE":
                     technique = action_data.get("technique", "")
                     payload = action_data.get("payload", "")
                     target_path = action_data.get("target", "/")
                     method = action_data.get("method", "POST").upper()
+                    content_type = action_data.get("content_type", "form")
+                    param_name = action_data.get("param_name", "payload")
                     full_url = target_path if target_path.startswith("http") else f"{target_url.rstrip('/')}{target_path}"
 
                     await broadcast_event(assessment_id, "probe_escalation", {
@@ -386,9 +411,12 @@ Begin your {analyzer_name} assessment. What is your first action?"""
 
                     try:
                         if method in ("POST", "PUT", "PATCH"):
-                            resp = await client.request(method, full_url, data={"payload": payload}, timeout=10)
+                            if content_type == "json":
+                                resp = await client.request(method, full_url, json={param_name: payload}, timeout=10)
+                            else:
+                                resp = await client.request(method, full_url, data={param_name: payload}, timeout=10)
                         else:
-                            resp = await client.request(method, full_url, params={"q": payload}, timeout=10)
+                            resp = await client.request(method, full_url, params={param_name: payload}, timeout=10)
 
                         body_text = resp.text[:2000]
                         observation = f"ESCALATION outcome: HTTP {resp.status_code} | Size: {len(resp.text)}\nBody: {body_text[:1000]}"
@@ -421,11 +449,15 @@ Begin your {analyzer_name} assessment. What is your first action?"""
                     except Exception as e:
                         observation = f"ESCALATION FAILED: {str(e)[:200]}"
 
-                    response = await asyncio.to_thread(session.inject_observation, observation)
+                    if use_tools and tool_use_id:
+                        response = await asyncio.to_thread(session.feed_tool_result, tool_use_id, observation)
+                    else:
+                        response = await asyncio.to_thread(session.inject_observation, observation)
 
                 elif action_type == "FUZZ":
                     fuzz_path = action_data.get("path", "/")
                     fuzz_param = action_data.get("param", "q")
+                    fuzz_method = action_data.get("method", "GET").upper()
                     wordlist_type = action_data.get("wordlist", "sqli")
                     full_url = fuzz_path if fuzz_path.startswith("http") else f"{target_url.rstrip('/')}{fuzz_path}"
 
@@ -453,7 +485,10 @@ Begin your {analyzer_name} assessment. What is your first action?"""
                     fuzz_results = []
                     for p in payloads:
                         try:
-                            resp = await client.get(full_url, params={fuzz_param: p}, timeout=8)
+                            if fuzz_method in ("POST", "PUT", "PATCH"):
+                                resp = await client.request(fuzz_method, full_url, data={fuzz_param: p}, timeout=8)
+                            else:
+                                resp = await client.get(full_url, params={fuzz_param: p}, timeout=8)
                             fuzz_results.append(f"  {p[:40]} -> HTTP {resp.status_code} ({len(resp.text)} bytes)")
                             if resp.status_code >= 500:
                                 fuzz_results[-1] += " *** SERVER ERROR ***"
@@ -467,7 +502,10 @@ Begin your {analyzer_name} assessment. What is your first action?"""
                         "observation": observation[:300],
                     }, time.time() * 1000)
 
-                    response = await asyncio.to_thread(session.inject_observation, observation)
+                    if use_tools and tool_use_id:
+                        response = await asyncio.to_thread(session.feed_tool_result, tool_use_id, observation)
+                    else:
+                        response = await asyncio.to_thread(session.inject_observation, observation)
 
                 else:
                     break

@@ -54,6 +54,7 @@ async def _cross_validate_issues(assessment_id: str, state: "AssessmentContext",
                 original_payload = vuln.get("payload", "")
                 method = vuln.get("method", "GET")
                 cwe = vuln.get("cwe", "")
+                request_meta = vuln.get("request_meta", {})
 
                 # Request multiple variant payloads for stronger confirmation
                 system = (
@@ -90,7 +91,28 @@ async def _cross_validate_issues(assessment_id: str, state: "AssessmentContext",
                 successes = 0
                 for variant_payload in variants[:2]:
                     try:
-                        if method.upper() == "POST":
+                        # Use request_meta to replay original request shape with swapped payload
+                        meta_ct = request_meta.get("content_type", "")
+                        meta_param = request_meta.get("param_name", "")
+                        meta_body = request_meta.get("full_body", {})
+                        meta_headers = request_meta.get("headers", {})
+
+                        if meta_ct and meta_param and meta_body:
+                            # Reconstruct original body with just payload value swapped
+                            replay_body = dict(meta_body)
+                            replay_body[meta_param] = variant_payload
+                            req_headers = {"User-Agent": "Mozilla/5.0 Phantom/1.0"}
+                            req_headers.update(meta_headers)
+                            if meta_ct == "json":
+                                resp = await client.request(method.upper(), full_url, json=replay_body,
+                                                           headers=req_headers, timeout=12)
+                            elif meta_ct == "form":
+                                resp = await client.request(method.upper(), full_url, data=replay_body,
+                                                           headers=req_headers, timeout=12)
+                            else:  # "params"
+                                resp = await client.request(method.upper(), full_url, params=replay_body,
+                                                           headers=req_headers, timeout=12)
+                        elif method.upper() == "POST":
                             resp = await client.post(full_url, data={"payload": variant_payload}, timeout=12)
                         else:
                             resp = await client.get(full_url, params={"q": variant_payload}, timeout=12)
@@ -104,18 +126,22 @@ async def _cross_validate_issues(assessment_id: str, state: "AssessmentContext",
                         # Check if payload is reflected (XSS indicator)
                         if check_reflection and variant_payload.lower() in body:
                             variant_confirmed = True
-                        # Status-based confirmation for IDOR/SSRF
+                        # IDOR: require sensitive fields in response, not just HTTP 200
                         if indicators.get("status_match") and resp.status_code == 200:
-                            variant_confirmed = True
+                            try:
+                                resp_json = resp.json() if "application/json" in resp.headers.get("content-type", "") else None
+                                if resp_json and isinstance(resp_json, dict):
+                                    _sensitive = ["email", "username", "phone", "password", "token", "ssn"]
+                                    if any(s in k.lower() for k in resp_json.keys() for s in _sensitive):
+                                        variant_confirmed = True
+                            except Exception:
+                                pass
                         # Redirect check for open redirect
                         if indicators.get("redirect_check") and resp.status_code in (301, 302, 303, 307):
                             location = resp.headers.get("location", "")
                             if variant_payload in location:
                                 variant_confirmed = True
-                        # Generic: HTTP 200 with a large body on a payload designed to extract data
-                        if not variant_confirmed and resp.status_code == 200 and len(body) > 100:
-                            if any(x in str(original_payload).lower() for x in ["or 1=1", "'--", "union select"]):
-                                variant_confirmed = True
+                        # Generic SQLi auto-confirm removed — HTTP 200 with content is not evidence of SQLi
 
                         if variant_confirmed:
                             successes += 1
@@ -203,9 +229,11 @@ Only suggest logically coherent chains. Maximum 3 chains."""
             }, time.time() * 1000)
 
             chain_succeeded = True
+            chain_context = {}  # Accumulates tokens, cookies, session IDs from each step
             for step_idx, step in enumerate(steps):
                 vuln_idx = step.get("vuln_index", 0)
                 action = step.get("action", "")
+                uses_output_from = step.get("uses_output_from")
 
                 await broadcast_event(assessment_id, "sequence_step", {
                     "chain_name": chain_name, "step_index": step_idx,
@@ -220,11 +248,58 @@ Only suggest logically coherent chains. Maximum 3 chains."""
                         full_url = endpoint if endpoint.startswith("http") else f"{target_url.rstrip('/')}{endpoint}"
                         method = vuln.get("method", "GET")
                         payload = vuln.get("payload", "")
+                        rmeta = vuln.get("request_meta", {})
 
-                        if method.upper() == "POST":
-                            resp = await client.post(full_url, data={"payload": payload}, timeout=12)
+                        # Inject chain context: tokens/cookies from prior steps
+                        chain_headers = {"User-Agent": "Mozilla/5.0 Phantom/1.0"}
+                        if uses_output_from is not None and uses_output_from in chain_context:
+                            prev = chain_context[uses_output_from]
+                            if prev.get("token"):
+                                chain_headers["Authorization"] = f"Bearer {prev['token']}"
+                            if prev.get("cookies"):
+                                chain_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in prev["cookies"].items())
+
+                        # Use request_meta for proper request reconstruction
+                        if rmeta.get("content_type") and rmeta.get("full_body"):
+                            replay_body = dict(rmeta["full_body"])
+                            if rmeta.get("param_name"):
+                                replay_body[rmeta["param_name"]] = payload
+                            chain_headers.update(rmeta.get("headers", {}))
+                            if rmeta["content_type"] == "json":
+                                resp = await client.request(method.upper(), full_url, json=replay_body, headers=chain_headers, timeout=12)
+                            elif rmeta["content_type"] == "form":
+                                resp = await client.request(method.upper(), full_url, data=replay_body, headers=chain_headers, timeout=12)
+                            else:
+                                resp = await client.request(method.upper(), full_url, params=replay_body, headers=chain_headers, timeout=12)
+                        elif method.upper() == "POST":
+                            resp = await client.post(full_url, data={"payload": payload}, headers=chain_headers, timeout=12)
                         else:
-                            resp = await client.get(full_url, params={"q": payload}, timeout=12)
+                            resp = await client.get(full_url, params={"q": payload}, headers=chain_headers, timeout=12)
+
+                        # Extract outputs for downstream steps
+                        step_output = {}
+                        try:
+                            resp_data = resp.json()
+                            if isinstance(resp_data, dict):
+                                for tk in ("token", "access_token", "jwt", "session_token"):
+                                    if resp_data.get(tk):
+                                        step_output["token"] = resp_data[tk]
+                                        break
+                                # Also check nested auth object
+                                auth_obj = resp_data.get("authentication", {})
+                                if isinstance(auth_obj, dict) and auth_obj.get("token"):
+                                    step_output["token"] = auth_obj["token"]
+                        except Exception:
+                            pass
+                        # Extract cookies from response
+                        resp_cookies = {}
+                        for cookie_hdr in resp.headers.get_list("set-cookie"):
+                            parts = cookie_hdr.split("=", 1)
+                            if len(parts) == 2:
+                                resp_cookies[parts[0].strip()] = parts[1].split(";")[0].strip()
+                        if resp_cookies:
+                            step_output["cookies"] = resp_cookies
+                        chain_context[step_idx] = step_output
 
                         step_success = resp.status_code in (200, 201, 301, 302)
                         await broadcast_event(assessment_id, "sequence_step", {
@@ -232,6 +307,7 @@ Only suggest logically coherent chains. Maximum 3 chains."""
                             "vuln_index": vuln_idx, "action": action,
                             "status": "success" if step_success else "failed",
                             "http_status": resp.status_code,
+                            "extracted": list(step_output.keys()),
                         }, time.time() * 1000)
 
                         if not step_success:
